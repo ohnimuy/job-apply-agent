@@ -30,6 +30,15 @@ def get_profile_text(user_id: str) -> str:
     return text
 
 
+def get_profile_text_raw(user_id: str) -> str:
+    """검증 없이 그대로 읽는다 - 웹 UI의 프로필 편집 화면처럼, 아직 200자
+    미만이라도 지금까지 쓴 내용을 보여줘야 하는 경우에 쓴다. 실제 JD 분석에는
+    반드시 get_profile_text()(가드 있는 버전)를 써야 한다."""
+    with SessionLocal() as session:
+        profile = session.query(Profile).filter(Profile.user_id == user_id).one_or_none()
+        return profile.markdown_text if profile else ""
+
+
 def save_profile(user_id: str, markdown_text: str) -> None:
     with SessionLocal() as session:
         profile = session.query(Profile).filter(Profile.user_id == user_id).one_or_none()

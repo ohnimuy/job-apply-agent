@@ -17,6 +17,7 @@ from typing import Optional
 
 from playwright.sync_api import sync_playwright
 
+from ..chat import login_sessions
 from ..db import queue_repo
 from ..platforms import jobkorea, linkedin, saramin, wanted  # noqa: F401  (import만으로 어댑터 등록됨)
 from ..platforms.base import get_adapter
@@ -25,9 +26,11 @@ from ..platforms.base import get_adapter
 def login(user_id: str, platform: str) -> None:
     """헤드풀 브라우저를 띄워서 사용자가 직접 로그인하게 하고, 세션을 저장.
 
-    지금은 cli.py 전용의 블로킹 input() 흐름 그대로다 - 웹 서비스용 async
-    start_login()/confirm_login() 분리는 Stage 3에서 추가된다 (이 함수는
-    그대로 두고 병행)."""
+    cli.py 전용의 블로킹 input() 흐름 - 로컬 관리자용 단일 세션에는 이 방식이
+    더 단순해서 그대로 유지한다. 웹 서비스(FastAPI)는 아래 start_login()/
+    confirm_login()의 async start/confirm 방식을 쓴다 (계획 문서에서 "의도된
+    중복"이라고 명시한 부분 - 원격/멀티세션용 프로토콜을 로컬 CLI에 억지로
+    씌울 이유가 없다)."""
     adapter = get_adapter(platform, user_id=user_id)
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=False)
@@ -40,6 +43,40 @@ def login(user_id: str, platform: str) -> None:
         context.storage_state(path=str(adapter.storage_state_path))
         browser.close()
     print(f"세션 저장 완료: {adapter.storage_state_path}")
+
+
+def start_login(user_id: str, platform: str) -> tuple[str, str]:
+    """헤드풀 브라우저를 띄우고 즉시 반환한다 (login()과 달리 blocking input()이
+    없다) - FastAPI 라우트가 asyncio.to_thread로 호출한다. 반환값은
+    (token, login_url). 사용자가 그 브라우저 창에서 로그인을 마치면 웹 UI가
+    confirm_login(token)을 호출해 세션을 저장한다.
+
+    브라우저 인스턴스는 이 호출 하나로 끝나지 않고 confirm_login()까지 살아있어야
+    하므로, `with sync_playwright()` 대신 start()/stop()으로 직접 생명주기를
+    관리하고 src/chat/login_sessions.py에 핸들을 보관해둔다."""
+    adapter = get_adapter(platform, user_id=user_id)
+    playwright = sync_playwright().start()
+    browser = playwright.chromium.launch(headless=False)
+    context = browser.new_context()
+    page = context.new_page()
+    page.goto(adapter.login_url())
+
+    token = login_sessions.register(user_id, platform, playwright, browser, context)
+    return token, adapter.login_url()
+
+
+def confirm_login(token: str) -> str:
+    """사용자가 브라우저에서 로그인을 마쳤다고 확인했을 때 호출. storage_state를
+    저장하고 브라우저를 닫는다. 반환값은 저장된 storage_state 경로."""
+    pending = login_sessions.pop(token)
+    if pending is None:
+        raise ValueError("유효하지 않거나 이미 처리된 로그인 토큰입니다.")
+
+    adapter = get_adapter(pending.platform, user_id=pending.user_id)
+    pending.context.storage_state(path=str(adapter.storage_state_path))
+    pending.browser.close()
+    pending.playwright.stop()
+    return str(adapter.storage_state_path)
 
 
 def run_approved(

@@ -74,3 +74,7 @@ def get_adapter(platform: str, user_id: str) -> PlatformAdapter:
             "platforms/ 아래에 새 어댑터를 추가하고 등록해주세요."
         )
     return _REGISTRY[platform](user_id=user_id)
+
+
+def list_registered_platforms() -> list[str]:
+    return list(_REGISTRY.keys())
