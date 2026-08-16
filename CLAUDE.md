@@ -234,12 +234,33 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
 - `executor_graph.py` — 승인된 항목이 있는 플랫폼마다 `Send()`로
   `run_platform` 노드를 병렬 팬아웃. checkpointer가 필요 없습니다 (멈추지
   않는 그래프). **`run_executor()`는 `app.ainvoke()`를 직접 쓰지 않고
-  `asyncio.to_thread()`로 sync `app.invoke()` 전체를 감쌉니다** - 실제
-  uvicorn 서버 안에서 `ainvoke()`를 쓰면 내부 sync Playwright 노드가
-  `playwright._impl._errors.Error: ... Sync API inside the asyncio loop`로
-  깨지는 걸 실제 브라우저 테스트로 발견했기 때문입니다 (아래 "알려진 한계"
-  참고). 새 그래프에 sync Playwright(또는 다른 asyncio-민감 라이브러리)
-  노드를 추가할 때는 이 패턴을 따르세요.
+  `src/async_utils.py`의 `run_in_fresh_thread()`로 sync `app.invoke()` 전체를
+  완전히 새 스레드에서 감쌉니다** - 실제 uvicorn 서버 안에서 `ainvoke()`를
+  쓰면 내부 sync Playwright 노드가 `playwright._impl._errors.Error: ... Sync
+  API inside the asyncio loop`로 깨지는 걸 실제 브라우저 테스트로 발견했기
+  때문입니다 (아래 "알려진 한계" 참고).
+
+### `src/async_utils.py` (Playwright ↔ asyncio 경계 유틸)
+
+`run_in_fresh_thread(func, *args, **kwargs)` - Playwright의 sync API를 건드리는
+모든 async 진입점(`executor_graph.run_executor()`, `chat/tools.py`의
+`search_jobs`/`open_job_posting`, `platforms.py`/`chat/tools.py`의
+`start_login`/`confirm_login` 바깥쪽 디스패치)이 `asyncio.to_thread()` 대신
+이 함수를 씁니다. `asyncio.to_thread()`의 공유 스레드풀은 스레드를 재사용하는데,
+아직 안 끝난 Playwright 인스턴스가 있는 스레드가 재사용되면 다른 Playwright
+호출과 충돌합니다 - `run_in_fresh_thread()`는 매번 완전히 새
+`threading.Thread`를 만들어서 이 충돌을 피합니다.
+
+**단, `start_login()`/`confirm_login()`처럼 서로 다른 시점에 별도로 호출되는데
+같은 브라우저를 계속 다뤄야 하는 경우는 `run_in_fresh_thread()`만으로는
+부족합니다** - Playwright 객체는 자신을 만든 스레드에서만 조작 가능해서,
+`start_login()`이 연 브라우저를 나중에(다른 스레드에서 실행되는)
+`confirm_login()`이 건드리면 `cannot switch to a different thread` 에러가
+납니다. 이런 "여러 호출에 걸쳐 같은 Playwright 객체를 계속 써야 하는" 경우는
+`src/chat/login_sessions.py`의 `LoginWorker`(로그인 하나당 전담 스레드 +
+작업 큐)처럼, 그 객체를 다루는 모든 작업을 항상 같은 하나의 스레드로
+라우팅하는 별도 패턴이 필요합니다. 새 기능에서 이 패턴이 또 필요해지면
+`LoginWorker`를 참고하세요.
 
 옛 `src/graph.py`(두 그래프가 한 파일에 있었고, interrupt() 없이 JSON 상태값
 방식이었던 버전)는 삭제되었습니다. 그 파일 상단의 "왜 interrupt()를 안
@@ -388,15 +409,26 @@ WAL + busy_timeout이 동시 쓰기 보호).
 
 ## 알려진 한계
 
-- **sync Playwright + LangGraph `ainvoke()`는 호출 컨텍스트에 따라 동작이
-  다릅니다.** 독립 `asyncio.run()` 스크립트에서는 문제없이(그리고 병렬로)
-  도는 것처럼 보였지만, 실제 uvicorn/FastAPI 서버 안에서 트리거하면
-  `playwright._impl._errors.Error: ... Sync API inside the asyncio loop`로
-  깨지는 걸 실제 브라우저 테스트로 발견했습니다. `src/graphs/executor_graph.py`
-  는 이제 `asyncio.to_thread()`로 sync `invoke()` 전체를 감싸서 우회합니다
-  (수정 후 실제 서버에서 재검증 완료, 병렬성도 유지됨). **새로 추가하는
-  그래프/노드가 Playwright 같은 asyncio-민감 라이브러리를 쓴다면, 독립
-  스크립트 검증만 믿지 말고 반드시 실제 서버(TestClient 이상)로 재확인하세요.**
+- **sync Playwright + asyncio는 계속 함정이 있었습니다 (세 번 겪음).**
+  (1) 독립 `asyncio.run()` 스크립트에서는 sync Playwright 노드가 LangGraph
+  `ainvoke()` 아래에서도 문제없이(그리고 병렬로) 도는 것처럼 보였지만, 실제
+  uvicorn/FastAPI 서버 안에서 트리거하면 `Sync API inside the asyncio loop`로
+  깨졌습니다 → `run_in_fresh_thread()`로 `app.invoke()` 전체를 새 스레드에서
+  돌리도록 수정. (2) `asyncio.to_thread()`(공유 스레드풀, 스레드 재사용)로
+  했더니, 아직 안 끝난 Playwright 인스턴스가 있는 스레드가 재사용되면서 다른
+  Playwright 호출과 충돌해 같은 에러가 재발 → `run_in_fresh_thread()`(매번
+  완전히 새 스레드)로 교체. (3) 그런데 `start_login()`/`confirm_login()`처럼
+  서로 다른 시점에 별도 호출되면서 같은 브라우저를 계속 다뤄야 하는 경우는
+  "매번 새 스레드"가 오히려 문제였습니다 - Playwright 객체는 자신을 만든
+  스레드에서만 조작 가능해서, 다른 스레드에서 조작하면 `cannot switch to a
+  different thread`가 났습니다 → `LoginWorker`(로그인 하나당 전담 스레드를
+  계속 살려두고 모든 조작을 그 스레드로 라우팅)로 최종 수정. 자세한 내용은
+  `src/async_utils.py`와 `src/chat/login_sessions.py`의 모듈 docstring 참고.
+  **새로 추가하는 코드가 Playwright 같은 asyncio-민감 라이브러리를 쓴다면,
+  독립 스크립트 검증만 믿지 말고 반드시 실제 서버(TestClient 이상)로
+  재확인하고, "한 번의 호출로 끝나는가" vs "여러 호출에 걸쳐 같은 객체를
+  계속 쓰는가"를 구분해서 각각 `run_in_fresh_thread()`/`LoginWorker` 패턴
+  중 맞는 쪽을 쓰세요.**
 - 동시에 여러 **프로세스**를 띄우는 상황(예: cron으로 uvicorn/cli.py를 겹쳐
   실행)은 SQLite의 WAL+busy_timeout이 어느 정도 완화하지만, `login_sessions.py`
   /`profile_interview.py`의 인메모리 진행 상태는 여전히 프로세스 하나 전제입니다.
