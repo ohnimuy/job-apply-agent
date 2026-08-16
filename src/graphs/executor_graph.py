@@ -13,13 +13,25 @@ Send()로 "run_platform" 노드를 하나씩 병렬로 띄운다.
 액션이며(오늘의 approve-batch/run-executor 2단계 흐름과 동일), 배치 승인이
 자동으로 이 그래프를 트리거하지 않는다.
 
-동시 실행 검증: 4개 플랫폼에 각각 1초짜리 sleep을 넣고 ainvoke()로 재봤을 때
-총 소요시간이 ~1초였다 (4초가 아니라) - sync 노드가 ainvoke() 아래에서도 진짜
-동시 실행됨을 재확인했다 (src/graph.py의 원래 검증과 같은 방식).
+동시 실행 검증 (및 정정): Stage 2에서 독립 스크립트(`asyncio.run()` 최상위)로
+쟀을 때는 sync Playwright 노드가 `ainvoke()` 아래에서도 문제없이, 그리고 병렬로
+동작하는 것처럼 보였다 (4개 플랫폼 1초 sleep이 ~1초). 하지만 실제 uvicorn/FastAPI
+이벤트 루프 안에서 WebSocket 요청으로 이 그래프를 트리거해보니
+`playwright._impl._errors.Error: It looks like you are using Playwright Sync
+API inside the asyncio loop`가 실제로 발생했다 - LangGraph가 sync 노드를
+스레드풀로 내보내는 방식이 호출 컨텍스트(독립 스크립트 vs 이미 떠 있는 이벤트
+루프)에 따라 달라지는 것으로 보인다. 계획 문서가 미리 준비해둔 폴백대로,
+`run_executor()`가 `app.ainvoke()`를 직접 쓰는 대신 `asyncio.to_thread()`로
+동기 `app.invoke()` 전체를 완전히 분리된 스레드에서 돌리도록 바꿨다 - 이미
+`executor.start_login()`/`confirm_login()`이 `asyncio.to_thread`로 감싸져서
+문제없이 동작하는 것과 같은 패턴이다. 그래프 노드 코드(`_run_platform_node`
+등) 자체는 무수정이고, sync `invoke()`도 Send() 팬아웃 시 스레드풀을 쓰므로
+플랫폼별 병렬성은 그대로 유지된다 (아래에서 재검증).
 """
 
 from __future__ import annotations
 
+import asyncio
 import operator
 from typing import Annotated, Optional, TypedDict
 
@@ -91,14 +103,18 @@ async def run_executor(
     브라우저조차 안 띄움). 반환값은 플랫폼별 사이클 결과 리스트다.
     """
     app = build_executor_graph()
-    out = await app.ainvoke(
-        {
-            "user_id": user_id,
-            "platforms": platforms,
-            "resume_file_path": resume_file_path,
-            "dry_run": dry_run,
-            "headless": headless,
-            "results": [],
-        }
-    )
+
+    def _invoke_sync() -> dict:
+        return app.invoke(
+            {
+                "user_id": user_id,
+                "platforms": platforms,
+                "resume_file_path": resume_file_path,
+                "dry_run": dry_run,
+                "headless": headless,
+                "results": [],
+            }
+        )
+
+    out = await asyncio.to_thread(_invoke_sync)
     return out.get("results", [])
