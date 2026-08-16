@@ -241,6 +241,11 @@
   font-size: 12px;
 }
 
+.login-status-pending {
+  color: var(--accent);
+  font-size: 12px;
+}
+
 .login-status-none {
   color: var(--text-muted);
   font-size: 12px;

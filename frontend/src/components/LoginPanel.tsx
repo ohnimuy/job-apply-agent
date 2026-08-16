@@ -56,24 +56,37 @@ export function LoginPanel() {
       <div className="muted small">
         로그인을 누르면 이 컴퓨터에서 브라우저 창이 새로 열립니다 (백엔드와 같은 머신일 때만 동작).
       </div>
-      {platforms.map((p) => (
-        <div key={p.platform}>
-          <div className="login-row">
-            <span>{p.platform}</span>
-            <span className={p.logged_in ? "login-status-ok" : "login-status-none"}>
-              {p.logged_in ? "로그인됨" : "미로그인"}
-            </span>
-            {pendingToken[p.platform] ? (
-              <button onClick={() => confirmLogin(p.platform)}>로그인 완료했어요</button>
-            ) : (
-              <button onClick={() => startLogin(p.platform)} className="secondary">
-                로그인
-              </button>
+      {platforms.map((p) => {
+        const pending = Boolean(pendingToken[p.platform]);
+        return (
+          <div key={p.platform}>
+            <div className="login-row">
+              <span>{p.platform}</span>
+              <span
+                className={
+                  p.logged_in ? "login-status-ok" : pending ? "login-status-pending" : "login-status-none"
+                }
+              >
+                {p.logged_in ? "로그인됨" : pending ? "확인 대기 중" : "미로그인"}
+              </span>
+              {pending ? (
+                <button onClick={() => confirmLogin(p.platform)}>로그인했으면 확인</button>
+              ) : (
+                <button onClick={() => startLogin(p.platform)} className="secondary">
+                  로그인
+                </button>
+              )}
+            </div>
+            {pending && !errors[p.platform] && (
+              <div className="muted small">
+                새로 열린 브라우저 창에서 실제로 로그인을 마친 뒤에 위 버튼을 눌러주세요. 아직
+                "미로그인"입니다 - 브라우저 창이 열린 것만으로는 로그인된 게 아닙니다.
+              </div>
             )}
+            {errors[p.platform] && <div className="error-text small">{errors[p.platform]}</div>}
           </div>
-          {errors[p.platform] && <div className="error-text small">{errors[p.platform]}</div>}
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
