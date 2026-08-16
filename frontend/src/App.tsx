@@ -3,6 +3,7 @@ import { api } from "./api/client";
 import { ChatWindow } from "./components/ChatWindow";
 import { QueuePanel } from "./components/QueuePanel";
 import { LoginPanel } from "./components/LoginPanel";
+import { ProfilePanel } from "./components/ProfilePanel";
 import "./App.css";
 
 function LoginScreen({ onLoggedIn }: { onLoggedIn: () => void }) {
@@ -78,6 +79,7 @@ export default function App() {
       <div className="app-sidebar">
         <QueuePanel refreshKey={refreshKey} />
         <LoginPanel />
+        <ProfilePanel />
       </div>
     </div>
   );

@@ -9,6 +9,8 @@ from typing import Optional
 
 from pydantic import BaseModel
 
+from ..profile_schema import CareerLedger
+
 
 class LoginRequest(BaseModel):
     email: str
@@ -67,11 +69,13 @@ class ExecutorRunResponse(BaseModel):
 
 
 class ProfileOut(BaseModel):
-    markdown_text: str
+    ledger: CareerLedger
+    rendered_text: str
+    gaps: list[str]
 
 
 class ProfileUpdateRequest(BaseModel):
-    markdown_text: str
+    ledger: CareerLedger
 
 
 class PlatformStatusOut(BaseModel):

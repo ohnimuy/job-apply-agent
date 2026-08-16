@@ -17,7 +17,19 @@ JD 분석/작성 에이전트 양쪽에 씁니다.
 기존 CLI(`cli.py`)는 DB/그래프 레이어를 직접 찌르는 얇은 로컬 dev/admin
 도구로 남아있습니다 - 주 인터페이스는 웹 채팅 UI입니다. 재설계 배경과
 Stage별 설계 결정은 `C:\Users\aeb\.claude\plans\imperative-toasting-hellman.md`
-에 전체 기록이 있습니다.
+에 전체 기록이 있습니다 (이 계획 파일은 2026-08-17 이력 원장 재설계 계획으로
+덮어써졌습니다 - CLI→서비스 재설계는 이미 끝났고 코드에 반영되어 있습니다).
+
+**2026-08-17 방향 전환**: 실사용 중 "플랫폼 자동 제출(Playwright로 지원하기
+버튼까지 누르는 것)이 각 플랫폼이 공식 지원하는 기능이 아니고 셀렉터도
+미검증 추정치라 리스크는 큰데 차별화 가치는 크지 않다"는 판단이 나왔습니다.
+그래서 이후 개발 우선순위는 제출 자동화가 아니라 **이력 원장(career
+ledger)을 구조화하고, JD gaps를 근거로 에이전트가 원장을 계속 채우도록
+유도하는 것**으로 옮겨갔습니다 (`src/profile_schema.py`의 `CareerLedger`,
+`src/chat/tools.py`의 `update_profile_freeform`/`profile_status`). 제출
+자동화 코드(`src/agents/executor.py`, `platform_agent.py`,
+`src/platforms/*`) 자체는 그대로 남아있고 계속 동작합니다 - 우선순위가
+옮겨간 것이지 폐기된 게 아닙니다.
 
 ## 절대 건드리면 안 되는 설계 원칙 (수정 요청 시 반드시 재확인)
 
@@ -162,6 +174,17 @@ approve-batch/run-executor 2단계 흐름과 같은 모델).
 (TestClient 이상)에서 재확인해야 합니다** - 독립 스크립트에서의 결과가
 그대로 옮겨간다고 가정하면 안 됩니다 (아래 "알려진 한계" 참고).
 
+**브라우저 자동화 도구로 이 프론트엔드를 테스트할 때 주의**: chrome-devtools-mcp의
+`fill` 툴이 이 앱의 React controlled input(예: `LoginScreen`의 이메일/비밀번호
+필드)에 값을 넣어도 React state가 갱신되지 않아 실제로는 빈 값으로 남는 게
+2026-08-17 이력 원장 재설계 검증 중 관찰됐습니다 (스크린샷/스냅샷 모두 성공
+응답을 반환하지만 실제 화면엔 placeholder만 보임). 대신 `evaluate_script`로
+네이티브 `HTMLInputElement.prototype.value` setter를 직접 호출한 뒤
+`dispatchEvent(new Event('input', {bubbles: true}))`로 React의 합성 이벤트를
+발생시키면 정상 동작합니다 (버튼 클릭도 `element.click()`으로 직접 트리거하는
+편이 더 안정적이었음). claude-in-chrome 확장이 연결 안 돼 있을 때의 대체
+경로로도 chrome-devtools-mcp를 씁니다.
+
 ## 패키지/모듈별 상세
 
 ### `cli.py` (루트 엔트리포인트, 로컬 dev/admin 툴)
@@ -197,7 +220,12 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   `Conversation`, `Message`. 전부 `user_id`로 스코핑됨. `QueueItem.id`가
   LangGraph의 `thread_id`도 겸합니다. `QueueItem`은
   `reasoning`/`matched_strengths`/`gaps`도 저장합니다 (예전 `queue_store.json`
-  에는 없던 필드 - 웹 승인 UI가 근거를 보여줘야 해서 추가).
+  에는 없던 필드 - 웹 승인 UI가 근거를 보여줘야 해서 추가). `Profile.data`는
+  `JSON` 컬럼(예전엔 `markdown_text: Text`) - `src/profile_schema.py`의
+  `CareerLedger.model_dump(mode="json")` 결과를 통째로 저장합니다. 정규화된
+  여러 테이블이 아니라 단일 JSON 컬럼을 쓰는 이유는 `profile_repo.py` 상단
+  docstring 참고 (사용자 1명, 쓰기 빈도 낮음, 갭 탐지도 파이썬에서 전체
+  객체를 순회하면 되므로 FK/CRUD 복잡도가 실익이 없음).
 - `engine.py` — sync 엔진(`SessionLocal`, LangGraph 노드/CLI용)과 async
   엔진(`AsyncSessionLocal`, FastAPI 라우트용)이 같은 `./data/app.db` 파일
   하나를 가리킵니다. `PRAGMA journal_mode=WAL` + `busy_timeout`으로 동시
@@ -207,8 +235,13 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   `user_id` 인자. **`approve_batch()`가 의도적으로 없습니다** - 승인은 오직
   `ingest_graph`의 checkpoint resume을 통해서만 일어나야 배치 승인 게이트가
   한 곳에서만 지켜집니다.
-- `profile_repo.py` — `get_profile_text()`(>200자 가드 있음, `writer.py`용),
-  `get_profile_text_raw()`(가드 없음, 웹 UI 편집 화면용), `save_profile()`.
+- `profile_repo.py` — `get_ledger(user_id) -> CareerLedger`(항상 값 반환,
+  가드 없음), `get_profile_text(user_id) -> str`(writer.py용 - 원장이
+  실질적으로 비어있으면 `FileNotFoundError`, `is_ledger_effectively_empty()`
+  기준), `save_ledger(user_id, ledger)`. 2026-08-17 이력 원장 재설계 전에는
+  `markdown_text`(자유 텍스트) + `get_profile_text_raw()`였습니다 - 지금은
+  `src/profile_schema.py`의 `CareerLedger`를 구조화 저장하고,
+  `render_ledger_as_text()`(순수 포매터, LLM 호출 없음)로 텍스트를 만듭니다.
 - `chat_repo.py` — `Conversation`/`Message` CRUD. `Message.content`는
   Anthropic content-block 리스트를 그대로 저장합니다 (요약 텍스트 아님) -
   대화 재개 시 `tool_use`/`tool_result` 페어링이 정확해야 하기 때문.
@@ -276,18 +309,33 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   세션 포함)가 막힙니다. `writer.py`는 LangGraph가 sync 노드를 스레드풀로
   돌려주므로 sync 클라이언트로 둬도 괜찮습니다. 시스템 프롬프트에 이 파일
   맨 위의 "절대 건드리면 안 되는 설계 원칙" 4가지가 행동 제약으로 명시되어
-  있습니다.
+  있습니다. 2026-08-17 이력 원장 재설계로 `add_jd` 결과의 `gaps`를 보고
+  자연스럽게 프로필 보완을 유도하고, 사용자가 새 정보를 언급하면
+  `update_profile_freeform`으로 반영하라는 가이드가 추가됐습니다 (스스로
+  지어내거나 먼저 나서서 고치러 가지 않는다는 제약도 함께 명시 - 실제 채팅
+  테스트로 이 가이드에 따라 자연스럽게 툴을 호출하는 것까지 확인함).
 - `tools.py` — 툴 스키마(`writer.ANALYSIS_TOOL`과 같은 패턴) + `dispatch()`.
   `approve_batch`/`skip_items`는 항상 `status=="drafted"`로 먼저 필터링한
   뒤 `ingest_graph.resume_ingest()`를 거칩니다 (REST 레이어와 같은 안전장치).
+  `update_profile`(최초 인터뷰 전용)과 `update_profile_freeform`(그 이후
+  수시 업데이트용 - 대화 중 언급된 새 정보나 JD gaps에 대한 답변)이 분리되어
+  있습니다. `profile_status`는 현재 원장 요약+gaps를 조회합니다
+  (`find_ledger_gaps` 재사용).
 - `browser_explore.py` — `search_jobs()`/`open_job_posting()`. 원칙 2번의
   범위 조정으로 추가된 기능 - Playwright 기반(claude-in-chrome 아님, 백엔드
   헤드리스 프로세스가 독립적으로 호출 못 하는 도구라서). `search_jobs`의
   URL/셀렉터는 `wanted.py`처럼 미검증 추정치입니다.
-- `profile_interview.py` — `setup_profile.py`의 `QUESTIONS`/
-  `ORGANIZE_SYSTEM_PROMPT`를 재사용해서 채팅 턴 단위로 인터뷰를 진행합니다.
-  진행 상태(`conversation_id` → 몇 번째 질문인지)는 인메모리 딕셔너리에
-  있습니다 - 단일 프로세스 전제, 재시작하면 진행 중이던 인터뷰는 날아갑니다.
+- `profile_interview.py` — 진입점이 두 개입니다. `advance()`는
+  `setup_profile.py`의 `QUESTIONS`/`BOOTSTRAP_SYSTEM_PROMPT`를 재사용해서
+  채팅 턴 단위로 최초 부트스트랩 인터뷰를 진행합니다 (진행 상태는
+  `conversation_id` → 몇 번째 질문인지를 담은 인메모리 딕셔너리 - 단일
+  프로세스 전제, 재시작하면 진행 중이던 인터뷰는 날아갑니다).
+  `merge_freeform(user_id, text)`는 기존 `CareerLedger` 전체 + 새 텍스트를
+  Claude에게 주고 **원장 전체를 다시 구조화해서 통째로 반환**받아 저장합니다
+  (부분 패치가 아님 - JSON patch/리스트 아이템 매칭 로직을 직접 구현할
+  필요가 없고, 개인 원장 규모에서 토큰 비용 차이는 무의미하다는 판단).
+  둘 다 `_call_ledger_tool()`(forced tool-use + `CareerLedger.model_validate()`)
+  을 공유합니다.
 - `login_sessions.py` — `executor.start_login()`이 띄운, 아직
   `confirm_login()`을 안 받은 헤드풀 브라우저 핸들을 담아두는 인메모리
   레지스트리. 역시 단일 프로세스 전제.
@@ -306,7 +354,10 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   실제로는 안 쓰이던 pydantic이 여기서 처음 실사용됨).
 - `routers/` — `auth`, `chat`(세션 관리 + WebSocket), `queue`(대기열
   CRUD/JD 인입/승인/스킵, 전부 그래프 경유), `executor`(dry_run 기본 True),
-  `platforms`(로그인 상태/시작/확인), `profile`(조회/수정).
+  `platforms`(로그인 상태/시작/확인), `profile`(조회/수정 - `GET`은
+  `{ledger, rendered_text, gaps}`를 반환, 프론트 원장 뷰어가 씀. `PUT`은
+  구조만 맞춰 유지했고 이번 재설계에서 이 라우트를 호출하는 프론트 편집
+  UI는 만들지 않았습니다 - 원장 수정은 계속 채팅으로만).
   `queue.py`의 스크린샷 엔드포인트는 `filename`에 `/`, `\`, `..`가 있으면
   400을 반환합니다 (path traversal 방지).
 
@@ -316,8 +367,12 @@ Writer Agent. Claude API를 tool use(`submit_jd_analysis` 도구, `tool_choice`�
 강제)로 호출해서 JD 분석 결과와 초안을 구조화된 JSON으로 받습니다.
 `SYSTEM_PROMPT`에 "마스터 프로필에 없는 사실을 지어내지 말 것" 원칙이 명시되어
 있습니다 - 이 프롬프트를 고칠 때 이 원칙을 빼지 마세요. `_load_profile_text(user_id)`
-가 `src/db/profile_repo.py`에서 프로필을 읽습니다 (예전엔 전역 `PROFILE_PATH`
-파일). `run_writer_analysis()`는 순수 함수(JD/이미지 in → Claude 결과 out)라
+가 `src/db/profile_repo.py`의 `get_profile_text()`에서 프로필을 읽습니다
+(예전엔 전역 `PROFILE_PATH` 파일, 그다음엔 `Profile.markdown_text` - 지금은
+`CareerLedger`를 `render_ledger_as_text()`로 렌더링한 텍스트). `writer.py`
+자체는 이 텍스트 하나만 받으므로 2026-08-17 이력 원장 재설계에서 전혀
+수정되지 않았습니다 - 구조화 스키마가 이 경계 뒤에 완전히 가려져 있습니다.
+`run_writer_analysis()`는 순수 함수(JD/이미지 in → Claude 결과 out)라
 `src/graphs/ingest_graph.py`의 writer 노드가 그대로 재사용합니다. 예전에
 있던 `analyze_and_draft()`/`__main__`(두 번째 JD 인입 경로)은 제거했습니다 -
 `_load_profile_text`가 `user_id`를 요구하게 되면서 호출자가 없어졌고, `cli.py`
@@ -359,17 +414,35 @@ WAL + busy_timeout이 동시 쓰기 보호).
 
 무수정. JD 입력(URL/텍스트/이미지)을 정규화하는 순수 유틸.
 
+### `src/profile_schema.py` (이력 원장 스키마 - 2026-08-17 신규)
+
+`anthropic`을 import하지 않는 순수 Pydantic + stdlib 모듈. `CareerLedger`
+(contact/pitch/work_experiences/projects/skills/education/preferences)가
+이력 원장의 구조화 스키마입니다. `LEDGER_TOOL`(`CareerLedger.model_json_schema()`
+기반 tool-use 스키마, 중첩 `$defs`/`$ref` 사용 - 실 API 호출로 신뢰성
+확인함)을 `src/setup_profile.py`의 부트스트랩 인터뷰와
+`src/chat/profile_interview.py`의 수시 병합이 공유합니다.
+`render_ledger_as_text(ledger) -> str`는 순수 포매터(LLM 호출 없음)로
+`writer.py`가 읽는 텍스트를 만들고, `find_ledger_gaps(ledger) -> list[str]`
+는 정량화 안 된 성과/빈 스킬 같은 휴리스틱 갭을 찾아 채팅 툴
+`profile_status`와 프론트 원장 뷰어 둘 다에서 재사용됩니다.
+`is_ledger_effectively_empty()`가 예전 ">200자" 가드를 대체합니다
+(렌더링이 결정론적이라 글자수 기준은 더 이상 의미가 없음).
+
 ### `src/setup_profile.py`
 
-`QUESTIONS`/`ORGANIZE_SYSTEM_PROMPT`는 `src/chat/profile_interview.py`가
-재사용합니다. `run_interview(user_id)`가 이제 `profile_repo.save_profile()`
-로 DB에 저장합니다 (예전엔 파일). 블로킹 `input()` 루프는 `cli.py setup-profile`
-전용으로 남아있습니다.
+`QUESTIONS`(7개 섹션 인터뷰 질문)는 그대로, `BOOTSTRAP_SYSTEM_PROMPT`
+(예전 `ORGANIZE_SYSTEM_PROMPT`에서 이름 변경)는 이제 자유 텍스트 마크다운이
+아니라 `LEDGER_TOOL`을 강제 호출해 `CareerLedger`로 구조화합니다. 둘 다
+`src/chat/profile_interview.py`가 재사용합니다. `run_interview(user_id)`가
+`profile_repo.save_ledger()`로 DB에 저장합니다. 블로킹 `input()` 루프는
+`cli.py setup-profile` 전용으로 남아있습니다.
 
 ### `profile/master_profile.md`
 
-더 이상 실제로 읽히지 않습니다 (레거시 파일 - 프로필은 이제 DB `Profile`
-테이블에 유저별로 저장됩니다). 예전 파일 기반 워크플로를 참고할 때만 보세요.
+더 이상 실제로 읽히지 않습니다 (레거시 파일 - 프로필은 이제 DB `Profile.data`
+컬럼에 `CareerLedger` JSON으로 저장됩니다). 예전 파일 기반 워크플로를 참고할
+때만 보세요.
 
 ### `frontend/` (React + Vite + TypeScript, 웹 채팅 UI)
 
@@ -383,6 +456,10 @@ WAL + busy_timeout이 동시 쓰기 보호).
   타입은 없음 - 프론트에서 기존 `tool_result` 이벤트로부터 유도).
 - `src/components/{ApprovalPrompt,QueuePanel,LoginPanel}.tsx` — 승인/스킵
   버튼(REST 직접 호출), 대기열 카드, 플랫폼 로그인 상태/버튼.
+- `src/components/ProfilePanel.tsx` (2026-08-17 신규) — 사이드바 진입점
+  버튼 + 읽기 전용 모달. `GET /profile`의 `rendered_text`/`gaps`를 그대로
+  보여줍니다. 편집 폼 없음(원장 수정은 채팅으로만) - 이번 재설계 전까지
+  프론트엔드에 프로필 화면이 전혀 없었습니다.
 - 상태관리는 `useState`+fetch뿐입니다 (Redux/라우터 없음, 한 페이지라 충분).
 
 ### `data/` (커밋하지 않음, `.gitignore`에 포함)

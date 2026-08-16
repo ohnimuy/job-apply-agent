@@ -21,8 +21,9 @@ from typing import Any, Optional
 
 from ..agents import executor as executor_agent
 from ..async_utils import run_in_fresh_thread
-from ..db import queue_repo
+from ..db import profile_repo, queue_repo
 from ..graphs import executor_graph, ingest_graph
+from ..profile_schema import find_ledger_gaps, render_ledger_as_text
 from . import browser_explore, profile_interview
 
 TOOLS: list[dict] = [
@@ -146,6 +147,29 @@ TOOLS: list[dict] = [
         },
     },
     {
+        "name": "update_profile_freeform",
+        "description": (
+            "사용자가 대화 중 자연스럽게 언급한 새 커리어 정보(예: '최근에 승진했어', "
+            "'이 프로젝트에서 Redis도 썼어')를 프로필(career ledger)에 반영합니다. "
+            "JD 분석 결과의 gaps를 사용자가 채워줬을 때도 이 툴을 쓰세요. update_profile은 "
+            "최초 인터뷰 전용이고, 이 툴은 그 이후 아무 때나 쓰는 수시 업데이트용입니다. "
+            "사용자가 실제로 말한 내용만 반영하고, 스스로 정보를 지어내 호출하지 마세요."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"text": {"type": "string", "description": "프로필에 반영할 새 정보 원문"}},
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "profile_status",
+        "description": (
+            "현재 프로필(career ledger)의 요약과 부족한 점(gaps)을 조회합니다. 사용자가 "
+            "'내 프로필 뭐가 부족해?' 같은 질문을 하면 쓰세요."
+        ),
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "search_jobs",
         "description": (
             "사용자가 이번 턴에 명시적으로 요청했을 때만 호출하세요 (예: '원티드에서 백엔드 "
@@ -234,6 +258,13 @@ async def dispatch(name: str, tool_input: dict, *, user_id: str, conversation_id
 
     if name == "update_profile":
         return await profile_interview.advance(user_id, conversation_id, tool_input.get("answer"))
+
+    if name == "update_profile_freeform":
+        return await profile_interview.merge_freeform(user_id, tool_input["text"])
+
+    if name == "profile_status":
+        ledger = profile_repo.get_ledger(user_id)
+        return {"rendered_text": render_ledger_as_text(ledger), "gaps": find_ledger_gaps(ledger)}
 
     if name == "search_jobs":
         return await run_in_fresh_thread(

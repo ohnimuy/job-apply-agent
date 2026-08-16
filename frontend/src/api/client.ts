@@ -45,6 +45,37 @@ export interface PlatformStatus {
   logged_in: boolean;
 }
 
+export interface CareerLedger {
+  contact: { name: string; email: string; phone: string; links: string[] };
+  pitch: string;
+  work_experiences: {
+    id: string;
+    company: string;
+    title: string;
+    period: string;
+    achievements: string[];
+    tech_stack: string[];
+  }[];
+  projects: {
+    id: string;
+    name: string;
+    period: string;
+    role: string;
+    problem: string;
+    actions: string;
+    result: string;
+  }[];
+  skills: { languages: string[]; frameworks_tools: string[]; other: string[] };
+  education: { id: string; school: string; degree: string; field: string; period: string; note: string }[];
+  preferences: { desired_roles: string[]; salary_range: string; work_style: string; motivation: string };
+}
+
+export interface ProfileOut {
+  ledger: CareerLedger;
+  rendered_text: string;
+  gaps: string[];
+}
+
 export type ChatEvent =
   | { type: "text"; text: string }
   | { type: "tool_call"; name: string; input: Record<string, unknown> }
@@ -64,6 +95,8 @@ export const api = {
   skipItem: (id: string) => request<QueueItem>(`/queue/${id}/skip`, { method: "POST" }),
 
   createChatSession: () => request<{ id: string }>("/chat/sessions", { method: "POST" }),
+
+  getProfile: () => request<ProfileOut>("/profile"),
 
   listPlatforms: () => request<PlatformStatus[]>("/platforms"),
   startLogin: (platform: string) =>

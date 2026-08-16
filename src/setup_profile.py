@@ -1,13 +1,18 @@
-"""마스터 프로필을 대화형으로 만드는 CLI.
+"""이력 원장(career ledger)을 대화형으로 만드는 CLI.
 
-터미널에서 질문에 답하면, 답변을 모아서 Claude에게 "정리만" 시킵니다
-(없는 내용을 지어내지 말고 사용자가 말한 것만 문서 형식으로 정돈하라고
-명시적으로 지시함). 결과는 src/db/profile_repo.py를 통해 유저별 DB 행으로
+터미널에서 질문에 답하면, 답변을 모아서 Claude에게 구조화된 CareerLedger로
+"정리만" 시킵니다 (없는 내용을 지어내지 말고 사용자가 말한 것만 스키마에
+맞게 구조화하라고 명시적으로 지시함, tool_choice로 submit_career_ledger
+호출을 강제). 결과는 src/db/profile_repo.py를 통해 유저별 DB 행으로
 저장되고, 다시 실행하면 기존 내용을 덮어씁니다.
 
-QUESTIONS/ORGANIZE_SYSTEM_PROMPT는 src/chat/profile_interview.py가 그대로
+QUESTIONS/BOOTSTRAP_SYSTEM_PROMPT는 src/chat/profile_interview.py가 그대로
 재사용한다 (채팅으로 한 턴씩 진행하는 버전) - 여기 있는 _ask()의 블로킹
 input() 루프는 cli.py 전용으로만 남겨뒀다.
+
+2026-08-17 이력 원장 재설계 전에는 답변을 자유 텍스트 마크다운으로만
+정리했다(ORGANIZE_SYSTEM_PROMPT). 지금은 같은 "지어내지 말 것" 원칙을
+유지한 채로 구조화된 CareerLedger를 만든다 - src/profile_schema.py 참고.
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ import os
 import anthropic
 
 from .db import profile_repo
+from .profile_schema import CareerLedger, LEDGER_TOOL, LEDGER_TOOL_NAME, is_ledger_effectively_empty
 
 MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-5")
 
@@ -41,54 +47,18 @@ QUESTIONS = [
     ),
 ]
 
-ORGANIZE_SYSTEM_PROMPT = """\
-당신은 사용자가 방금 답한 내용을 아래 마크다운 템플릿 형식으로 '정리'하는 역할입니다.
-반드시 지킬 것:
-1. 사용자가 말하지 않은 사실을 추가하거나 지어내지 마세요. 표현만 다듬으세요.
-2. 정보가 없는 항목은 비워두거나 "(미기재)"로 남겨두세요.
-3. 아래 템플릿의 섹션 구조를 그대로 따르세요.
+BOOTSTRAP_SYSTEM_PROMPT = """\
+당신은 사용자가 방금 답한 인터뷰 내용을 구조화된 career ledger로 만드는
+역할입니다. 반드시 submit_career_ledger 툴을 호출해서 결과를 제출하세요.
 
-템플릿:
-# 마스터 프로필
-
-## 기본 정보
-- 이름:
-- 이메일:
-- 전화번호:
-- 포트폴리오/깃허브/링크드인:
-
-## 한 줄 소개 (엘리베이터 피치)
-
-## 경력
-### [회사명] ([기간])
-- 직무:
-- 주요 성과:
-- 사용 기술/스택:
-
-## 프로젝트
-### [프로젝트명]
-- 기간:
-- 역할:
-- 문제/배경:
-- 한 일:
-- 결과:
-
-## 스킬
-- 언어:
-- 프레임워크/툴:
-- 기타:
-
-## 학력/자격증
-
-## 희망 조건
-- 희망 직무/포지션:
-- 희망 연봉 범위 (선택):
-- 희망 근무 형태:
-- 이직 사유 / 다음 커리어에서 원하는 것:
-
-## 지원 시 주의사항 (Writer Agent가 반드시 지켜야 할 것)
-- 과장하거나 없는 경험을 지어내지 말 것
-- 실제 마스터 프로필에 없는 내용은 JD에 맞춰 "강조"만 하고 "창작"하지 말 것
+지켜야 할 원칙:
+1. 사용자가 말하지 않은 사실을 추가하거나 지어내지 마세요. 답변에 있는
+   내용을 스키마에 맞게 구조화하고 표현만 다듬으세요.
+2. 회사/프로젝트/학력이 여러 개면 각각 별도 항목으로 나누세요.
+3. 정보가 없는 필드는 빈 문자열이나 빈 배열로 남겨두세요 - 채우려고
+   지어내지 마세요.
+4. 성과(achievements)는 사용자가 말한 표현을 최대한 살리되, 여러 개면
+   항목별로 나눠서 배열에 담으세요.
 """
 
 
@@ -105,8 +75,8 @@ def _ask(prompt: str) -> str:
 
 
 def run_interview(user_id: str) -> None:
-    existing = profile_repo.get_profile_text_raw(user_id)
-    if existing.strip():
+    existing = profile_repo.get_ledger(user_id)
+    if not is_ledger_effectively_empty(existing):
         print("기존 프로필이 있습니다. 이번 인터뷰 답변으로 덮어씁니다.")
 
     answers = {}
@@ -118,12 +88,15 @@ def run_interview(user_id: str) -> None:
     client = anthropic.Anthropic()
     response = client.messages.create(
         model=MODEL,
-        max_tokens=4096,
-        system=ORGANIZE_SYSTEM_PROMPT,
+        max_tokens=8192,
+        system=BOOTSTRAP_SYSTEM_PROMPT,
+        tools=[LEDGER_TOOL],
+        tool_choice={"type": "tool", "name": LEDGER_TOOL_NAME},
         messages=[{"role": "user", "content": f"다음은 사용자 답변입니다:\n\n{raw_answers_text}"}],
     )
-    markdown = "".join(block.text for block in response.content if block.type == "text")
+    tool_use_block = next(b for b in response.content if b.type == "tool_use")
+    ledger = CareerLedger.model_validate(tool_use_block.input)
 
-    profile_repo.save_profile(user_id, markdown)
+    profile_repo.save_ledger(user_id, ledger)
     print("\n저장 완료.")
     print("내용을 한 번 직접 열어서 확인/수정하는 걸 추천합니다 (특히 숫자로 된 성과들).")

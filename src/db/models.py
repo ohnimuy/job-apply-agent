@@ -37,14 +37,19 @@ class User(Base):
 
 
 class Profile(Base):
-    """master_profile.md 대체. 유저당 1행, setup_profile.py와 같은 덮어쓰기 방식."""
+    """master_profile.md 대체. 유저당 1행, setup_profile.py와 같은 덮어쓰기 방식.
+
+    data는 src/profile_schema.py의 CareerLedger를 model_dump(mode="json")한
+    결과를 통째로 저장한다 (자유 텍스트 markdown_text 컬럼이었던 것을 구조화된
+    JSON으로 교체 - 2026-08-17 이력 원장 재설계). 정규화된 여러 테이블 대신
+    단일 JSON 컬럼을 쓰는 이유는 src/db/profile_repo.py 상단 docstring 참고."""
 
     __tablename__ = "profiles"
     __table_args__ = (UniqueConstraint("user_id", name="uq_profiles_user_id"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
-    markdown_text: Mapped[str] = mapped_column(Text, default="")
+    data: Mapped[dict] = mapped_column(JSON, default=dict)
     updated_at: Mapped[datetime] = mapped_column(default=_now, onupdate=_now)
 
 
