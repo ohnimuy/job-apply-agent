@@ -2,18 +2,22 @@
 
 터미널에서 질문에 답하면, 답변을 모아서 Claude에게 "정리만" 시킵니다
 (없는 내용을 지어내지 말고 사용자가 말한 것만 문서 형식으로 정돈하라고
-명시적으로 지시함). 결과는 profile/master_profile.md 에 저장되고,
-다시 실행하면 기존 내용을 보여주고 이어서/수정해서 채울 수 있습니다.
+명시적으로 지시함). 결과는 src/db/profile_repo.py를 통해 유저별 DB 행으로
+저장되고, 다시 실행하면 기존 내용을 덮어씁니다.
+
+QUESTIONS/ORGANIZE_SYSTEM_PROMPT는 src/chat/profile_interview.py가 그대로
+재사용한다 (채팅으로 한 턴씩 진행하는 버전) - 여기 있는 _ask()의 블로킹
+input() 루프는 cli.py 전용으로만 남겨뒀다.
 """
 
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
 import anthropic
 
-PROFILE_PATH = Path(os.environ.get("PROFILE_PATH", "./profile/master_profile.md"))
+from .db import profile_repo
+
 MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-5")
 
 QUESTIONS = [
@@ -100,10 +104,10 @@ def _ask(prompt: str) -> str:
     return "\n".join(lines).strip()
 
 
-def run_interview() -> None:
-    if PROFILE_PATH.exists() and PROFILE_PATH.stat().st_size > 0:
-        print(f"기존 프로필이 있습니다: {PROFILE_PATH}")
-        print("이번 인터뷰 답변으로 덮어씁니다. 기존 파일은 별도로 백업해두세요 (cp 명령 등).")
+def run_interview(user_id: str) -> None:
+    existing = profile_repo.get_profile_text_raw(user_id)
+    if existing.strip():
+        print("기존 프로필이 있습니다. 이번 인터뷰 답변으로 덮어씁니다.")
 
     answers = {}
     for key, question in QUESTIONS:
@@ -120,11 +124,6 @@ def run_interview() -> None:
     )
     markdown = "".join(block.text for block in response.content if block.type == "text")
 
-    PROFILE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    PROFILE_PATH.write_text(markdown, encoding="utf-8")
-    print(f"\n저장 완료: {PROFILE_PATH}")
+    profile_repo.save_profile(user_id, markdown)
+    print("\n저장 완료.")
     print("내용을 한 번 직접 열어서 확인/수정하는 걸 추천합니다 (특히 숫자로 된 성과들).")
-
-
-if __name__ == "__main__":
-    run_interview()

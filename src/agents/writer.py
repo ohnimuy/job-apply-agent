@@ -2,8 +2,8 @@
 JD에 맞춘 이력서 요약/자기소개서 초안을 씁니다.
 
 여기서 지원 버튼을 누르는 일은 절대 하지 않습니다 (그건 Executor Agent 역할).
-Writer Agent의 결과물은 항상 queue_store에 'drafted' 상태로만 쌓이고,
-사람이 배치 승인을 해야 다음 단계로 넘어갑니다.
+Writer Agent의 결과물은 항상 DB(src/db/queue_repo.py)에 'drafted' 상태로만
+쌓이고, 사람이 배치 승인을 해야 다음 단계로 넘어갑니다.
 """
 
 from __future__ import annotations

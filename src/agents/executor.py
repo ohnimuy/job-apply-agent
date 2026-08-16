@@ -1,8 +1,8 @@
 """Executor Agent: 승인된(approved) 항목만 실제로 브라우저를 열어 지원합니다.
 
 안전장치:
-- queue_store에서 status == 'approved' 인 것만 처리 (drafted는 절대 건드리지 않음 -
-  즉 배치 승인 없이는 여기까지 아무것도 못 옵니다).
+- DB(src/db/queue_repo.py)에서 status == 'approved' 인 것만 처리 (drafted는
+  절대 건드리지 않음 - 즉 배치 승인 없이는 여기까지 아무것도 못 옵니다).
 - DRY_RUN 기본값 True. 실제로 제출 버튼까지 누르게 하려면 명시적으로
   dry_run=False (CLI에서는 --live 플래그)를 줘야 합니다. 처음 몇 번은
   꼭 dry_run으로 결과 스크린샷을 확인하고 나서 live로 넘어가세요.

@@ -6,42 +6,84 @@
 
 JD(채용공고)를 넣으면 마스터 프로필과 대조해서 이력서 요약/자기소개서
 초안을 쓰고, 사람이 배치 단위로 한 번 승인하면 채용 플랫폼별로 병렬
-에이전트를 띄워 실제 지원까지 진행하는 개인용 Python CLI 도구입니다.
-LangGraph로 오케스트레이션하고, Playwright로 브라우저를 자동화합니다.
+에이전트를 띄워 실제 지원까지 진행하는 개인용 서비스입니다. 원래는
+Typer 기반 로컬 CLI 도구였지만, 2026-08-16 세션에서 "자연어 채팅
+인터페이스 + 세션/계정별 이력 메모리를 가진 서비스"로 재설계했습니다
+(FastAPI 백엔드 + React 채팅 UI + SQLite DB + LangGraph
+interrupt()/checkpointer). LangGraph로 오케스트레이션하고, Playwright로
+브라우저를 자동화하고, Claude를 tool-use 기반 채팅 오케스트레이터와
+JD 분석/작성 에이전트 양쪽에 씁니다.
+
+기존 CLI(`cli.py`)는 DB/그래프 레이어를 직접 찌르는 얇은 로컬 dev/admin
+도구로 남아있습니다 - 주 인터페이스는 웹 채팅 UI입니다. 재설계 배경과
+Stage별 설계 결정은 `C:\Users\aeb\.claude\plans\imperative-toasting-hellman.md`
+에 전체 기록이 있습니다.
 
 ## 절대 건드리면 안 되는 설계 원칙 (수정 요청 시 반드시 재확인)
 
-이 세 가지는 여러 차례 사용자와 논의 끝에 명시적으로 결정된 것들입니다.
+이 원칙들은 여러 차례 사용자와 논의 끝에 명시적으로 결정된 것들입니다
+(2번은 2026-08-16 서비스 재설계 세션에서 범위가 한 번 좁혀졌습니다).
 "더 자동화해달라"는 요청이 와도, 아래 원칙을 깨는 방향이면 먼저 사용자에게
-왜 이 원칙이 있는지 설명하고 확인을 받으세요 (README와 각 모듈 docstring에
-이유가 적혀 있습니다).
+왜 이 원칙이 있는지 설명하고 확인을 받으세요.
 
-1. **배치 승인 게이트 유지**: `queue_store`의 `drafted` → `approved` 전이는
-   반드시 사람이 `approve-batch`를 실행해야만 일어납니다. Executor/PlatformAgent가
-   `drafted` 상태 항목을 직접 처리하게 만들지 마세요.
-2. **자동 크롤링(Scraper) 추가 금지**: 여러 플랫폼을 순회하며 공고를 긁어오는
-   기능은 의도적으로 뺐습니다 (`README.md` "이 도구가 하지 않는 것" 참고).
-   JD는 사용자가 `add-jd`로 그때그때 넣습니다.
+1. **배치 승인 게이트 유지**: `drafted` → `approved` 전이는 반드시 사람의
+   명시적 승인 행동(웹 UI의 승인 버튼, 채팅의 `approve_batch` 툴 호출, CLI의
+   `approve-batch`)으로만 일어납니다. 이 전이는 오직
+   `src/graphs/ingest_graph.py`의 `interrupt()`/checkpointer resume 한 곳을
+   통해서만 이뤄지도록 설계되어 있습니다 - `src/db/queue_repo.py`에는
+   의도적으로 `approve_batch()` 같은 직접 상태 변경 함수가 없습니다. 새
+   코드를 추가할 때도 `drafted` 항목을 다른 경로로 `approved`로 바꾸지
+   마세요.
+2. **백그라운드/대량 자동 크롤링 금지** (2026-08-16 세션에서 범위 조정):
+   여러 플랫폼을 에이전트가 알아서 스스로 순회하며 공고를 긁어모으는
+   백그라운드 스케줄 작업은 여전히 금지입니다. 다만 **사용자가 채팅으로
+   명시적으로 요청할 때마다** 에이전트가 Playwright로 (사용자 본인의 로그인
+   세션을 재사용해) 사람처럼 브라우저 액션(검색, 클릭, 페이지 이동)을
+   수행해 특정 플랫폼을 탐색/검색하는 것은 허용됩니다
+   (`src/chat/browser_explore.py`의 `search_jobs`/`open_job_posting`). 경계는
+   "한 번의 요청 = 한 번의 탐색 행동"입니다 - 자율 반복 실행이나 스케줄링은
+   금지. `src/chat/orchestrator.py`의 시스템 프롬프트에 이 제약이 명시되어
+   있습니다.
 3. **봇 탐지 우회(스텔스) 기법 금지**: playwright-stealth 같은 라이브러리나
-   지문 위장 기법을 추가하지 마세요. 사용자 본인의 로그인 세션(storage_state)을
-   재사용하는 것 이상의 우회는 하지 않습니다.
+   지문 위장 기법을 추가하지 마세요. 사용자 본인의 로그인 세션(storage_state)
+   을 재사용하는 것 이상의 우회는 하지 않습니다.
 4. **`dry_run` 기본값은 항상 True**: `run_approved`, `PlatformAgent.run_cycle`,
-   CLI의 `run-executor` 모두 기본이 dry-run이고, 실제 제출은 `--live`를
-   명시해야만 일어납니다. 이 기본값을 바꾸지 마세요.
+   `executor_graph.run_executor`, CLI의 `run-executor`, `POST /executor/run`,
+   채팅의 `run_executor` 툴 모두 기본이 dry-run이고, 실제 제출은 명시적 동의
+   (CLI `--live` + confirm, 채팅 오케스트레이터의 명시적 확인 턴)가 있어야만
+   일어납니다. 이 기본값을 바꾸지 마세요.
 
 ## 개발 환경 / 커맨드
 
 ```bash
-python -m venv venv && source venv/bin/activate
+# 백엔드
+python -m venv venv && source venv/bin/activate   # Windows는 venv\Scripts\activate
 pip install -r requirements.txt
-playwright install chromium
-cp .env.example .env   # ANTHROPIC_API_KEY 채우기
+python -m playwright install chromium
+cp .env.example .env   # ANTHROPIC_API_KEY 채우기, SEED_USER_EMAIL/PASSWORD 확인
+
+# 프론트엔드
+cd frontend && npm install
+cp .env.example .env   # 기본값(http://localhost:8000) 그대로 써도 됨
 
 # 문법/임포트 확인 (실제 API 키나 브라우저 없이도 가능)
-python -m py_compile cli.py src/*.py src/agents/*.py src/platforms/*.py
-python -c "import sys; sys.path.insert(0,'.'); from src.graph import build_ingest_graph, build_executor_graph; build_ingest_graph(); build_executor_graph(); print('OK')"
+python -m py_compile cli.py src/*.py src/agents/*.py src/platforms/*.py \
+  src/db/*.py src/graphs/*.py src/chat/*.py src/api/*.py src/api/routers/*.py
+python -c "
+import sys; sys.path.insert(0,'.')
+from src.graphs.executor_graph import build_executor_graph
+from src.checkpointer import open_checkpointer
+build_executor_graph()
+print('OK')
+"
+cd frontend && npx tsc -b && npm run build
 
-# CLI 실행 (README.md에 전체 흐름 있음)
+# 서비스 실행 (주 인터페이스)
+uvicorn src.api.main:app --reload            # 터미널 1: 백엔드 (http://localhost:8000)
+cd frontend && npm run dev                    # 터미널 2: 프론트엔드 (http://localhost:5173)
+# 브라우저에서 http://localhost:5173 접속, .env의 SEED_USER_EMAIL/PASSWORD로 로그인
+
+# CLI (로컬 dev/admin 툴, README.md에 전체 흐름 있음)
 python cli.py setup-profile
 python cli.py login wanted
 python cli.py add-jd --text "..."
@@ -51,202 +93,324 @@ python cli.py run-executor          # dry-run
 python cli.py run-executor --live   # 실제 제출
 ```
 
-이 저장소에는 아직 자동화된 테스트 스위트(pytest 등)가 없습니다. `src/queue_store.py`처럼
-순수 로직인 모듈은 실제 Claude API나 Playwright 없이도 `DATA_DIR` 환경변수를 임시
-디렉토리로 돌려서 테스트할 수 있습니다. `src/agents/writer.py`나 `src/agents/executor.py`
-처럼 외부 의존성(Anthropic API, 브라우저)이 있는 모듈은 `anthropic.Anthropic`이나
-`PlatformAgent.run_cycle` 자체를 monkeypatch해서 로직만 검증하는 걸 권장합니다
-(이 프로젝트를 처음 만들 때 그렇게 검증했습니다).
+이 저장소에는 아직 pytest 같은 형식적 테스트 스위트가 없습니다. 매 Stage마다
+`DATA_DIR`/`CHECKPOINTER_DB_PATH` 환경변수를 임시 디렉토리로 돌리는 일회성
+검증 스크립트로 확인해왔습니다 (`writer.run_writer_analysis`나 오케스트레이터의
+`anthropic.AsyncAnthropic`을 monkeypatch해서 실제 API 키 없이 로직만 검증 -
+이 프로젝트를 서비스로 재설계할 때 그렇게 검증했습니다). **중요**: 독립
+스크립트(`asyncio.run()` 최상위)로 통과한 검증이 실제 FastAPI/uvicorn 서버
+안에서도 똑같이 동작한다고 가정하지 마세요 - `src/graphs/executor_graph.py`의
+sync Playwright 노드가 정확히 이 이유로 한 번 깨졌었습니다 (아래 "알려진
+한계" 참고). UI 변경은 실제로 프론트엔드/백엔드를 둘 다 띄우고 브라우저로
+클릭해서 확인하세요.
 
 ## 아키텍처 한눈에 보기
 
 ```
-사용자가 add-jd로 JD 하나 투입
+브라우저(React, frontend/)
+  │  로그인(쿠키 세션) + WebSocket 채팅 + REST(대기열 카드, 로그인 버튼)
+  ▼
+FastAPI (src/api/)
+  ├─ routers/auth.py      쿠키 세션 로그인/로그아웃
+  ├─ routers/chat.py      POST/GET /chat/sessions, WS /chat/ws/{id}
+  ├─ routers/queue.py     대기열 CRUD, JD 인입, 승인/스킵 (전부 그래프 경유)
+  ├─ routers/executor.py  POST /executor/run (dry_run 기본 True)
+  ├─ routers/platforms.py 로그인 상태/시작/확인
+  └─ routers/profile.py   마스터 프로필 조회/수정
         │
         ▼
-  ingest_graph (LangGraph)
-  normalize → writer  ──▶ queue_store.json 에 status="drafted"로 저장
-        │
-        │  (사람이 list로 확인 후 approve-batch 실행)
-        ▼
-  drafted → approved   ◀── 배치 승인 게이트, 여기가 유일한 human gate
+채팅 오케스트레이터 (src/chat/orchestrator.py)
+  Claude tool-use 루프 (anthropic.AsyncAnthropic) - src/chat/tools.py의 툴들을
+  Stage 1~3 함수로 직접 디스패치 (내부 HTTP 없음)
         │
         ▼
-  executor_graph (LangGraph, Send로 병렬 팬아웃)
-  approved 항목이 있는 플랫폼마다 PlatformAgent 하나씩 동시 실행
-  ┌───────────┐  ┌───────────┐  ┌───────────┐
-  │  wanted   │  │  saramin  │  │ jobkorea  │  ... (플랫폼별 독립 실행)
-  │  agent    │  │  agent    │  │  agent    │
-  └───────────┘  └───────────┘  └───────────┘
-        │               │              │
-        ▼               ▼              ▼
-  각자 자기 플랫폼의 storage_state로 로그인, approved 항목만 처리,
-  dry_run이면 스크린샷만 남기고, --live면 실제 제출 후 상태를
-  submitted/failed로 갱신
+  ┌─────────────────────────────┐     ┌──────────────────────────────────┐
+  │ ingest_graph (interrupt())   │     │ executor_graph (Send() 팬아웃)     │
+  │ normalize → writer →         │     │ 플랫폼마다 PlatformAgent 하나씩    │
+  │ approval_gate(멈춤) →        │     │ 동시 실행, DB에서 approved 항목    │
+  │ mark_approved/skipped        │     │ 자동 감지                          │
+  │ (src/graphs/ingest_graph.py) │     │ (src/graphs/executor_graph.py)    │
+  └─────────────────────────────┘     └──────────────────────────────────┘
+        │                                       │
+        ▼                                       ▼
+  src/checkpointer.py               src/agents/{writer,executor,platform_agent}.py
+  (AsyncSqliteSaver,                src/platforms/{base,generic_filler,wanted,...}.py
+   승인 게이트 상태 저장)                  │
+        │                                       ▼
+        ▼                          Playwright (사용자 본인 세션 재사용,
+  src/db/ (SQLAlchemy, SQLite)      user_id별 storage_state/screenshot 디렉토리)
+  User/Profile/QueueItem/
+  PlatformSession/Conversation/
+  Message - QueueItem.id가
+  ingest_graph의 thread_id 역할도 겸함
 ```
 
-병렬 실행이 실제로 동시에 도는지는 `langgraph`의 `Send()` API로 검증했습니다
-(4개 플랫폼에 각 1초 sleep을 넣고 측정 시 총 소요시간이 ~1초였음 - 순차였다면
-~4초). `src/graph.py`의 `_route_to_platforms` / `_run_platform_node`가 그 구현입니다.
+**ingest_graph와 executor_graph는 의도적으로 분리된 그래프입니다.**
+`interrupt()`/checkpointer는 오직 `drafted → approved` 승인 게이트에만 쓰고,
+"지금 뭐가 대기 중인지" 조회하는 용도로는 절대 쓰지 않습니다 - `QueueItem`
+테이블(DB)이 유일한 진실 공급원이고, checkpointer는 `QueueItem.id == thread_id`
+로만 연결됩니다. 배치 승인("전부 승인해줘")은 DB에서 `drafted` id들을 조회한
+뒤, 각 id에 대해 `ingest_graph`를 `Command(resume="approved")`로 동시에
+(`asyncio.gather`) 재개하는 식으로 구현됩니다. 승인이 자동으로 제출까지
+이어지지 않습니다 - "배치 승인"과 "실제 제출"은 여전히 분리된 두 액션입니다
+(오늘의 웹 UI/채팅에서도 승인 따로, 실행 따로 - 이전 CLI의
+approve-batch/run-executor 2단계 흐름과 같은 모델).
+
+`executor_graph`의 플랫폼별 병렬 실행이 실제로 동시에 도는지는 `Send()` API로
+검증했습니다 (4개 플랫폼에 각 1초 sleep을 넣고 측정 시 총 소요시간이 ~1초 -
+순차였다면 ~4초). 다만 **이 검증은 반드시 실제 FastAPI/uvicorn 서버 컨텍스트
+(TestClient 이상)에서 재확인해야 합니다** - 독립 스크립트에서의 결과가
+그대로 옮겨간다고 가정하면 안 됩니다 (아래 "알려진 한계" 참고).
 
 ## 패키지/모듈별 상세
 
-### `cli.py` (루트 엔트리포인트)
+### `cli.py` (루트 엔트리포인트, 로컬 dev/admin 툴)
 
-Typer 기반 CLI. 모든 사용자 명령이 여기 모여 있고, 실제 로직은 전부
-`src/` 아래 모듈에 위임합니다 (import를 함수 안에서 지연시켜서, `--help`만
-볼 때도 무거운 의존성이 안 불러와지게 해뒀습니다).
+Typer 기반 CLI. 시딩된 단일 유저(`_current_user_id()` → `src.db.bootstrap`)를
+항상 기본으로 씁니다. 모든 커맨드가 async 그래프/DB 함수를 `asyncio.run()`으로
+감싸서 호출합니다. `add-jd`/`approve-batch`/`skip`은 매번 새
+`AsyncSqliteSaver`를 열어서(`src.checkpointer.open_checkpointer()`) 그래프를
+재개하므로, 서로 다른 CLI 프로세스 호출 사이(`add-jd` 지금, `approve-batch`
+며칠 뒤)에도 승인 대기 상태가 체크포인터 SQLite 파일에 그대로 남아 이어집니다.
 
-- `setup-profile` — `src.setup_profile.run_interview()` 호출
-- `login <platform>` — `src.agents.executor.login()` 호출, 헤드풀 브라우저로
-  수동 로그인 후 세션 저장
-- `add-jd` — `src.graph.run_ingest()` 호출 (ingest_graph 실행)
-- `list` — `src.queue_store.list_items()` 결과를 표로 출력
-- `approve-batch` — `src.queue_store.approve_batch()` 호출 (배치 승인 게이트)
-- `skip` — `src.queue_store.skip_items()` 호출
-- `run-executor` — `src.graph.run_executor()` 호출 (executor_graph 실행, 플랫폼별 병렬)
+- `setup-profile` — `src.setup_profile.run_interview(user_id)` 호출 (DB에 저장)
+- `login <platform>` — `src.agents.executor.login(user_id, platform)` 호출,
+  헤드풀 브라우저로 수동 로그인 후 세션 저장 (블로킹 `input()` 방식, 웹의
+  `start_login`/`confirm_login`과는 별개 - 아래 executor.py 참고)
+- `add-jd` — `src.graphs.ingest_graph.start_ingest()` 호출 (interrupt까지 실행)
+- `list` — `src.db.queue_repo.list_items()` 결과를 표로 출력
+- `approve-batch`/`skip` — `src.graphs.ingest_graph.resume_ingest()`를
+  drafted 항목들에 동시 호출 (배치 승인 게이트)
+- `run-executor` — `src.graphs.executor_graph.run_executor()` 호출 (플랫폼별 병렬)
 
 ### `src/state.py`
 
 LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
-`FitAnalysis`, `Draft`, `ApplicationStatus`). 순수 타입 정의만 있고 로직은 없음.
-`executor_graph`의 상태(`MultiPlatformState`)는 `src/graph.py`에 따로 정의되어
-있습니다 (관심사가 달라서 분리함 - JD 하나 처리 vs 플랫폼별 배치 처리).
+`FitAnalysis`, `Draft`, `ApplicationStatus`). `GraphState`에 `user_id`(DB/조회
+스코핑용)와 `decision`(approval_gate의 interrupt 재개값)이 추가되었습니다.
+`executor_graph`의 상태(`MultiPlatformState`)는 `src/graphs/executor_graph.py`에
+따로 정의되어 있습니다.
 
-### `src/queue_store.py`
+### `src/db/` (SQLAlchemy, SQLite - 로컬 우선 단계)
 
-`data/queue.json` 파일 하나로 관리되는 "배치 승인 대기열"이자 이 프로젝트의
-유일한 소스 오브 트루스. `drafted → approved → submitted/failed/skipped`
-상태 전이가 전부 여기서 일어납니다. `PlatformAgent`들이 여러 스레드에서
-동시에 이 파일을 읽고 쓰기 때문에 모든 함수가 `threading.Lock`으로 감싸져
-있습니다 - 새 함수를 추가할 때도 이 패턴(`with _LOCK: items = _load(); ...; _save(items)`)을
-따르세요. `list_items(status=, platform=)`과 `distinct_platforms(status=)`가
-PlatformAgent/오케스트레이션 쪽에서 특히 많이 쓰입니다.
+- `models.py` — `User`, `Profile`, `QueueItem`, `PlatformSession`,
+  `Conversation`, `Message`. 전부 `user_id`로 스코핑됨. `QueueItem.id`가
+  LangGraph의 `thread_id`도 겸합니다. `QueueItem`은
+  `reasoning`/`matched_strengths`/`gaps`도 저장합니다 (예전 `queue_store.json`
+  에는 없던 필드 - 웹 승인 UI가 근거를 보여줘야 해서 추가).
+- `engine.py` — sync 엔진(`SessionLocal`, LangGraph 노드/CLI용)과 async
+  엔진(`AsyncSessionLocal`, FastAPI 라우트용)이 같은 `./data/app.db` 파일
+  하나를 가리킵니다. `PRAGMA journal_mode=WAL` + `busy_timeout`으로 동시
+  쓰기를 보호합니다 - 예전 `queue_store.py`의 `threading.Lock`을 대체하는
+  지점입니다.
+- `queue_repo.py` — `queue_store.py`(삭제됨)와 같은 함수 시그니처 +
+  `user_id` 인자. **`approve_batch()`가 의도적으로 없습니다** - 승인은 오직
+  `ingest_graph`의 checkpoint resume을 통해서만 일어나야 배치 승인 게이트가
+  한 곳에서만 지켜집니다.
+- `profile_repo.py` — `get_profile_text()`(>200자 가드 있음, `writer.py`용),
+  `get_profile_text_raw()`(가드 없음, 웹 UI 편집 화면용), `save_profile()`.
+- `chat_repo.py` — `Conversation`/`Message` CRUD. `Message.content`는
+  Anthropic content-block 리스트를 그대로 저장합니다 (요약 텍스트 아님) -
+  대화 재개 시 `tool_use`/`tool_result` 페어링이 정확해야 하기 때문.
+- `bootstrap.py` — `create_all()`(스키마 생성, migrations 없음) +
+  `seed_user()`(단일 유저 시딩, bcrypt 해시 - `passlib`가 아니라 `bcrypt`를
+  직접 씀, 최신 `bcrypt`와 `passlib`의 호환성 문제 때문).
 
-### `src/jd_ingest.py`
+### `src/checkpointer.py`
 
-JD 입력(URL/텍스트/이미지)을 정규화하는 유틸. URL은 `requests` + `BeautifulSoup`으로
-가볍게 한 페이지만 가져오고(대량 크롤링 아님), 이미지는 base64로 인코딩해서
-Claude vision에 바로 넘길 수 있는 content block으로 변환합니다.
+`open_checkpointer()` - `AsyncSqliteSaver`를 `CHECKPOINTER_DB_PATH`
+(기본 `./data/checkpoints.sqlite`)로 여는 팩토리. FastAPI는 lifespan에서
+한 번 열어서 앱 수명 동안 재사용하고, CLI는 커맨드마다 새로 엽니다.
 
-### `src/setup_profile.py`
+### `src/graphs/` (LangGraph 오케스트레이션의 중심)
 
-마스터 프로필(`profile/master_profile.md`)을 대화형으로 만드는 CLI 스크립트.
-터미널에서 질문하고 답변을 모아서, Claude에게 "정리만" 시킵니다 (없는 내용을
-지어내지 말라는 지시가 시스템 프롬프트에 명시되어 있음 - `ORGANIZE_SYSTEM_PROMPT`
-참고). 이 프로필이 Writer Agent의 유일한 사실 근거입니다.
+- `ingest_graph.py` — `normalize → writer → approval_gate(interrupt()) →
+  mark_approved/mark_skipped → END`. **핵심 제약**: `_approval_gate_node`는
+  `interrupt()` 호출과 결과 반환 외에 절대 다른 로직을 넣으면 안 됩니다 -
+  LangGraph는 재개 시 멈춰 있던 노드를 처음부터 다시 실행하므로, writer(비싼
+  Claude 호출 + DB 삽입)와 한 노드에 있으면 재개할 때마다 중복 실행됩니다.
+  `start_ingest(graph, user_id, jd_input) -> item_id`,
+  `resume_ingest(graph, item_id, decision)`이 진입점입니다.
+- `executor_graph.py` — 승인된 항목이 있는 플랫폼마다 `Send()`로
+  `run_platform` 노드를 병렬 팬아웃. checkpointer가 필요 없습니다 (멈추지
+  않는 그래프). **`run_executor()`는 `app.ainvoke()`를 직접 쓰지 않고
+  `asyncio.to_thread()`로 sync `app.invoke()` 전체를 감쌉니다** - 실제
+  uvicorn 서버 안에서 `ainvoke()`를 쓰면 내부 sync Playwright 노드가
+  `playwright._impl._errors.Error: ... Sync API inside the asyncio loop`로
+  깨지는 걸 실제 브라우저 테스트로 발견했기 때문입니다 (아래 "알려진 한계"
+  참고). 새 그래프에 sync Playwright(또는 다른 asyncio-민감 라이브러리)
+  노드를 추가할 때는 이 패턴을 따르세요.
 
-### `src/graph.py`
+옛 `src/graph.py`(두 그래프가 한 파일에 있었고, interrupt() 없이 JSON 상태값
+방식이었던 버전)는 삭제되었습니다. 그 파일 상단의 "왜 interrupt()를 안
+썼는지" 설계 노트가 스스로 "서버로 바꾸면 이 노트부터 업데이트하라"고 했던
+것에 대한 답이 지금의 `src/graphs/`입니다.
 
-LangGraph 오케스트레이션의 중심. 두 개의 독립된 그래프가 있습니다:
+### `src/chat/` (채팅 오케스트레이터 - cli.py를 대체하는 주 인터페이스)
 
-- `build_ingest_graph()` / `run_ingest()` — JD 하나 -> `normalize` 노드 ->
-  `writer` 노드 -> 큐에 저장. 이 그래프는 `add-jd` 한 번 호출될 때마다 새로
-  실행됩니다.
-- `build_executor_graph()` / `run_executor()` — 조건부 진입점
-  `_route_to_platforms`가 큐에서 `approved` 상태 항목이 있는 플랫폼 목록을
-  찾아서(또는 명시적으로 지정된 `platforms` 인자를 써서) `Send()`로 `run_platform`
-  노드를 플랫폼 수만큼 병렬로 팬아웃합니다. 각 브랜치는 `PlatformAgent`
-  하나를 만들어서 그 플랫폼의 사이클을 돌리고, 결과는 `MultiPlatformState.results`
-  (reducer: `operator.add`)에 자동으로 합쳐집니다.
+- `orchestrator.py` — Claude tool-use 루프. **`anthropic.AsyncAnthropic`을
+  씁니다** (`writer.py`/`setup_profile.py`의 sync `Anthropic`과 다름) - 이
+  오케스트레이터는 FastAPI WebSocket 핸들러 안에서 직접 await되므로, sync
+  클라이언트를 쓰면 Claude 응답을 기다리는 동안 이벤트 루프 전체(다른 채팅
+  세션 포함)가 막힙니다. `writer.py`는 LangGraph가 sync 노드를 스레드풀로
+  돌려주므로 sync 클라이언트로 둬도 괜찮습니다. 시스템 프롬프트에 이 파일
+  맨 위의 "절대 건드리면 안 되는 설계 원칙" 4가지가 행동 제약으로 명시되어
+  있습니다.
+- `tools.py` — 툴 스키마(`writer.ANALYSIS_TOOL`과 같은 패턴) + `dispatch()`.
+  `approve_batch`/`skip_items`는 항상 `status=="drafted"`로 먼저 필터링한
+  뒤 `ingest_graph.resume_ingest()`를 거칩니다 (REST 레이어와 같은 안전장치).
+- `browser_explore.py` — `search_jobs()`/`open_job_posting()`. 원칙 2번의
+  범위 조정으로 추가된 기능 - Playwright 기반(claude-in-chrome 아님, 백엔드
+  헤드리스 프로세스가 독립적으로 호출 못 하는 도구라서). `search_jobs`의
+  URL/셀렉터는 `wanted.py`처럼 미검증 추정치입니다.
+- `profile_interview.py` — `setup_profile.py`의 `QUESTIONS`/
+  `ORGANIZE_SYSTEM_PROMPT`를 재사용해서 채팅 턴 단위로 인터뷰를 진행합니다.
+  진행 상태(`conversation_id` → 몇 번째 질문인지)는 인메모리 딕셔너리에
+  있습니다 - 단일 프로세스 전제, 재시작하면 진행 중이던 인터뷰는 날아갑니다.
+- `login_sessions.py` — `executor.start_login()`이 띄운, 아직
+  `confirm_login()`을 안 받은 헤드풀 브라우저 핸들을 담아두는 인메모리
+  레지스트리. 역시 단일 프로세스 전제.
 
-파일 맨 위 docstring에 "왜 interrupt()/checkpointer를 안 썼는지"에 대한
-설계 노트가 있습니다 - 이 도구가 하루 종일 켜져 있는 서버가 아니라 CLI로
-그때그때 실행되는 프로그램이라, 그래프를 멈췄다 재개하는 것보다 파일 기반
-상태(queue_store)로 단계를 연결하는 게 더 단순하다고 판단했습니다. 이 판단을
-뒤집고 싶다면(예: 서버로 상시 구동하는 형태로 바꾼다면) 이 노트를 먼저
-업데이트하세요.
+### `src/api/` (FastAPI 백엔드)
+
+- `main.py` — 앱 팩토리. lifespan에서 `bootstrap.create_all()` +
+  `seed_user()` + `AsyncSqliteSaver`를 한 번 열어서 컴파일된 `ingest_graph`와
+  함께 `app.state`에 보관 (요청마다 새로 안 만듦). `FRONTEND_ORIGIN`에 대해
+  `allow_credentials=True`로 CORS 허용 (쿠키 인증이라 필요).
+- `security.py`/`deps.py` — `itsdangerous` 서명 쿠키 기반 최소 인증
+  (시딩 유저 1명, OAuth/CSRF 없음 - 로컬호스트 전용 단계 한정, 클라우드
+  노출 전 반드시 강화). `get_current_user_id()`가 사실상 모든 라우터의
+  인증 게이트입니다.
+- `schemas.py` — Pydantic 요청/응답 모델 (`requirements.txt`에는 있었지만
+  실제로는 안 쓰이던 pydantic이 여기서 처음 실사용됨).
+- `routers/` — `auth`, `chat`(세션 관리 + WebSocket), `queue`(대기열
+  CRUD/JD 인입/승인/스킵, 전부 그래프 경유), `executor`(dry_run 기본 True),
+  `platforms`(로그인 상태/시작/확인), `profile`(조회/수정).
+  `queue.py`의 스크린샷 엔드포인트는 `filename`에 `/`, `\`, `..`가 있으면
+  400을 반환합니다 (path traversal 방지).
 
 ### `src/agents/writer.py`
 
 Writer Agent. Claude API를 tool use(`submit_jd_analysis` 도구, `tool_choice`로
 강제)로 호출해서 JD 분석 결과와 초안을 구조화된 JSON으로 받습니다.
 `SYSTEM_PROMPT`에 "마스터 프로필에 없는 사실을 지어내지 말 것" 원칙이 명시되어
-있습니다 - 이 프롬프트를 고칠 때 이 원칙을 빼지 마세요. `run_writer_analysis()`가
-저수준 함수(Claude 호출만), `analyze_and_draft()`가 CLI에서 직접 쓰는 고수준
-래퍼(정규화 + 호출 + 큐 저장), `graph.py`의 `_writer_node`도 `run_writer_analysis()`를
-재사용합니다 - 로직 중복을 피하려는 의도이니 새 진입점을 만들 때도 이 저수준
-함수를 재사용하세요.
+있습니다 - 이 프롬프트를 고칠 때 이 원칙을 빼지 마세요. `_load_profile_text(user_id)`
+가 `src/db/profile_repo.py`에서 프로필을 읽습니다 (예전엔 전역 `PROFILE_PATH`
+파일). `run_writer_analysis()`는 순수 함수(JD/이미지 in → Claude 결과 out)라
+`src/graphs/ingest_graph.py`의 writer 노드가 그대로 재사용합니다. 예전에
+있던 `analyze_and_draft()`/`__main__`(두 번째 JD 인입 경로)은 제거했습니다 -
+`_load_profile_text`가 `user_id`를 요구하게 되면서 호출자가 없어졌고, `cli.py`
+와 채팅 오케스트레이터 둘 다 `ingest_graph.start_ingest()`라는 하나의 경로로
+통일됐습니다.
 
 ### `src/agents/executor.py`
 
-`login()`과 `run_approved()` 두 함수. `run_approved(platform=...)`는 특정
-플랫폼의 `approved` 항목만 처리합니다 (platform을 안 주면 하위 호환을 위해
-전체 처리). `PlatformAgent.run_cycle()`이 항상 `platform`을 넘겨서 호출하므로,
-여러 에이전트가 동시에 이 함수를 불러도 서로 다른 항목만 건드립니다. 각
-항목 처리는 별도 브라우저 컨텍스트(`browser.new_context(storage_state=...)`)를
-새로 만들어서 하고, 끝나면 바로 닫습니다 - 항목 간에 브라우저 상태를 공유하지
-않습니다.
+`login()`, `run_approved()`(예전부터 있던 sync/블로킹 함수들, `user_id` 인자
+추가) + `start_login()`/`confirm_login()`(웹용 async 2단계 플로우, Stage 3에서
+추가). `login()`은 cli.py 전용으로 블로킹 `input()` 방식을 그대로 유지합니다 -
+로컬 관리자용 단일 세션에 원격/멀티세션용 async 프로토콜을 억지로 씌울
+이유가 없다고 판단했습니다 (의도된 중복). `run_approved()`는
+`status == 'approved'` 인 것만 처리하고(drafted는 절대 안 건드림),
+`queue_store` 대신 `src/db/queue_repo.py`를 씁니다. `DRY_RUN` 기본값 True는
+그대로입니다.
 
 ### `src/agents/platform_agent.py`
 
-`PlatformAgent` 클래스 - 플랫폼 하나를 전담하는 에이전트. **"병렬 에이전트로
-설계해달라"는 요청이 구현된 곳**입니다. stateless라서 (상태는 전부
-`queue_store`에 있음) 매번 새로 만들어도 되고, 여러 스레드에서 서로 다른
-인스턴스를 동시에 돌려도 안전합니다. `run_cycle()`이 지금은 사실상
-`executor_agent.run_approved(platform=self.platform, ...)`를 감싸는 것뿐인데,
-이는 Scraper를 안 쓰기로 했기 때문에 "사이클"에서 할 일이 제출 실행뿐이라서
-그렇습니다. 나중에 플랫폼별로 사이클에 단계를 추가하고 싶으면(예: 원티드만
-지원 현황 조회를 추가) 이 메서드 안에서 하면 다른 플랫폼에 영향 없이 확장됩니다.
+`PlatformAgent` 클래스 - 플랫폼 하나를 전담하는 에이전트, `user_id`도
+받습니다. stateless라서 (상태는 전부 DB에 있음) 매번 새로 만들어도 되고,
+여러 스레드에서 서로 다른 인스턴스를 동시에 돌려도 안전합니다 (SQLite
+WAL + busy_timeout이 동시 쓰기 보호).
 
 ### `src/platforms/base.py`
 
-`PlatformAdapter` 추상 클래스 + `@register` 데코레이터 기반 레지스트리
-(`_REGISTRY`, `get_adapter()`). 새 플랫폼을 추가하는 유일한 방법은 이 클래스를
-상속하고 `@register`를 붙이는 것입니다. `login_url()`과 `fill_and_submit()`
-두 메서드만 구현하면 나머지(세션 저장 경로 관리 등)는 베이스 클래스가 처리합니다.
+`PlatformAdapter` 추상 클래스 + `@register` 데코레이터 기반 레지스트리.
+`__init__(self, user_id, storage_state_dir=None, screenshot_dir=None)` -
+`storage_state_path`/`screenshot_dir`가 `{디렉토리}/{user_id}/` 로
+네임스페이스됩니다 (한 서비스에 여러 유저가 생겨도 세션/스크린샷이
+안 섞이게). `get_adapter(platform, user_id)`, `list_registered_platforms()`.
 
-### `src/platforms/generic_filler.py`
+### `src/platforms/generic_filler.py`, `wanted.py`, 나머지 스텁들
 
-라벨 텍스트 기반으로 input/textarea를 채우는 범용 로직 (`FIELD_KEYWORDS`
-키워드 매칭). 여러 플랫폼 어댑터가 재사용할 수 있게 분리했습니다. 회사별
-커스텀 질문(자기소개서 문항 등)은 이 방식으로 못 채우는 게 정상이고,
-어댑터 쪽에서 `unmatched_labels`를 보고 제출을 보류하도록 설계되어 있습니다
-(이건 의도된 동작이지 버그가 아닙니다 - "이런 필드는 자동으로 못 채우니 사람이
-봐야 한다"는 안전장치입니다).
+로직은 이전과 동일합니다 (라벨 매칭, 미검증 셀렉터, 스텁 플랫폼들). `wanted.py`
+의 스크린샷 저장이 `self.screenshot_dir`(user 네임스페이스)를 씁니다.
 
-### `src/platforms/wanted.py`
+### `src/jd_ingest.py`
 
-유일하게 실제로 구현된 어댑터 (다른 플랫폼의 참고 구현). **셀렉터
-(`APPLY_BUTTON_SELECTORS`, `SUBMIT_BUTTON_SELECTORS`)는 실제 DOM을 검증하지
-않은 추정치**입니다 - 이 저장소를 열어서 작업하는 사람(또는 Claude Code)이
-`playwright codegen https://www.wanted.co.kr`으로 직접 확인하고 교체해야
-합니다. 봇 탐지 우회 기법은 의도적으로 안 넣었습니다 (파일 상단 docstring 참고).
+무수정. JD 입력(URL/텍스트/이미지)을 정규화하는 순수 유틸.
 
-### `src/platforms/saramin.py`, `jobkorea.py`, `linkedin.py`
+### `src/setup_profile.py`
 
-전부 스텁입니다. `login_url()`만 채워져 있고 `fill_and_submit()`은
-`NotImplementedError`를 던집니다. 이 상태로도 `run-executor`를 돌리면
-(해당 플랫폼에 approved 항목이 있을 때) 그 플랫폼 에이전트만 실패 처리되고
-다른 플랫폼은 정상 진행됩니다 - 이게 병렬/독립 설계의 장점입니다. 실제로
-구현할 때는 `wanted.py`를 템플릿으로 쓰세요.
+`QUESTIONS`/`ORGANIZE_SYSTEM_PROMPT`는 `src/chat/profile_interview.py`가
+재사용합니다. `run_interview(user_id)`가 이제 `profile_repo.save_profile()`
+로 DB에 저장합니다 (예전엔 파일). 블로킹 `input()` 루프는 `cli.py setup-profile`
+전용으로 남아있습니다.
 
 ### `profile/master_profile.md`
 
-Writer Agent의 유일한 사실 근거. 코드가 아니라 데이터지만, 이 프로젝트에서
-가장 중요한 파일입니다. 이 파일이 비어있거나 너무 짧으면
-`writer._load_profile_text()`가 예외를 던지도록 되어 있습니다 (매칭 품질
-저하를 미리 막기 위함).
+더 이상 실제로 읽히지 않습니다 (레거시 파일 - 프로필은 이제 DB `Profile`
+테이블에 유저별로 저장됩니다). 예전 파일 기반 워크플로를 참고할 때만 보세요.
+
+### `frontend/` (React + Vite + TypeScript, 웹 채팅 UI)
+
+- `src/api/client.ts` — 쿠키 인증 fetch 래퍼 (`credentials: "include"`
+  필수) + WebSocket 베이스 URL.
+- `src/App.tsx` — 로그인 화면 → 채팅 세션 생성 → `채팅 컬럼 + 사이드 패널`
+  레이아웃.
+- `src/components/ChatWindow.tsx` — WebSocket 메시지 스트림. `tool_result`
+  이벤트에서 `add_jd`가 `status: "drafted"` 항목을 반환하면 그 자리에서
+  `ApprovalPrompt`를 띄웁니다 (별도의 서버 푸시 `approval_prompt` 이벤트
+  타입은 없음 - 프론트에서 기존 `tool_result` 이벤트로부터 유도).
+- `src/components/{ApprovalPrompt,QueuePanel,LoginPanel}.tsx` — 승인/스킵
+  버튼(REST 직접 호출), 대기열 카드, 플랫폼 로그인 상태/버튼.
+- 상태관리는 `useState`+fetch뿐입니다 (Redux/라우터 없음, 한 페이지라 충분).
 
 ### `data/` (커밋하지 않음, `.gitignore`에 포함)
 
-런타임에 생성됩니다: `data/queue.json` (대기열), `data/sessions/<platform>.json`
-(로그인 세션 storage_state), `data/screenshots/` (dry-run/실행 결과 스크린샷).
-`data/sessions/*.json`에는 로그인 쿠키가 들어있으니 실수로 커밋하거나
-공유하지 않도록 주의하세요.
+런타임에 생성됩니다: `data/app.db`(SQLite, 전체 앱 상태),
+`data/checkpoints.sqlite`(LangGraph checkpointer), `data/sessions/<user_id>/<platform>.json`
+(로그인 세션 storage_state), `data/screenshots/<user_id>/`. 세션 파일에는
+로그인 쿠키가 들어있으니 실수로 커밋하거나 공유하지 않도록 주의하세요.
 
-## 환경 변수 (`.env`)
+## 환경 변수 (`.env`, 루트) / `frontend/.env`
 
+루트:
 - `ANTHROPIC_API_KEY` — 필수
-- `ANTHROPIC_MODEL` — Writer Agent가 쓸 모델 (기본값 `claude-sonnet-4-5`)
-- `DATA_DIR` — 큐/세션/스크린샷 저장 경로 (기본 `./data`), 테스트할 때 임시
-  디렉토리로 오버라이드하면 실제 데이터를 안 건드리고 격리 테스트 가능
-- `PROFILE_PATH` — 마스터 프로필 경로 (기본 `./profile/master_profile.md`)
+- `ANTHROPIC_MODEL` — Writer Agent/오케스트레이터가 쓸 모델 (기본값 `claude-sonnet-4-5`)
+- `DATA_DIR` — DB/세션/스크린샷 저장 경로 (기본 `./data`)
+- `DATABASE_URL` — SQLite 경로 (기본 `sqlite:///./data/app.db`, Postgres로 옮길 때 이 값만 바꾸면 됨)
+- `CHECKPOINTER_DB_PATH` — LangGraph checkpointer SQLite 경로 (기본 `./data/checkpoints.sqlite`)
+- `SEED_USER_EMAIL` / `SEED_USER_PASSWORD` — 로컬 단일 유저 시딩
+- `SECRET_KEY` — 세션 쿠키 서명용 (로컬호스트 전용 단계라 최소 구성 - 클라우드 배포 전 반드시 교체)
+- `FRONTEND_ORIGIN` — CORS 허용 origin (기본 `http://localhost:5173`)
 
-## 알려진 한계 (README.md와 중복되지만 코드 작업 시 특히 중요한 것들)
+`frontend/.env`:
+- `VITE_API_BASE_URL` — 백엔드 주소 (기본 `http://localhost:8000`)
 
-- 동시에 여러 **프로세스**를 띄우는 상황(예: cron으로 `cli.py`를 겹쳐 실행)은
-  보호되지 않습니다. `threading.Lock`은 한 프로세스 안의 스레드 경합만 막습니다.
-- 원티드 셀렉터는 미검증 추정치입니다.
-- 자동화된 테스트 스위트가 없습니다 (수동 monkeypatch 검증만 되어 있음).
+## 알려진 한계
+
+- **sync Playwright + LangGraph `ainvoke()`는 호출 컨텍스트에 따라 동작이
+  다릅니다.** 독립 `asyncio.run()` 스크립트에서는 문제없이(그리고 병렬로)
+  도는 것처럼 보였지만, 실제 uvicorn/FastAPI 서버 안에서 트리거하면
+  `playwright._impl._errors.Error: ... Sync API inside the asyncio loop`로
+  깨지는 걸 실제 브라우저 테스트로 발견했습니다. `src/graphs/executor_graph.py`
+  는 이제 `asyncio.to_thread()`로 sync `invoke()` 전체를 감싸서 우회합니다
+  (수정 후 실제 서버에서 재검증 완료, 병렬성도 유지됨). **새로 추가하는
+  그래프/노드가 Playwright 같은 asyncio-민감 라이브러리를 쓴다면, 독립
+  스크립트 검증만 믿지 말고 반드시 실제 서버(TestClient 이상)로 재확인하세요.**
+- 동시에 여러 **프로세스**를 띄우는 상황(예: cron으로 uvicorn/cli.py를 겹쳐
+  실행)은 SQLite의 WAL+busy_timeout이 어느 정도 완화하지만, `login_sessions.py`
+  /`profile_interview.py`의 인메모리 진행 상태는 여전히 프로세스 하나 전제입니다.
+- 원티드 셀렉터, `search_jobs`의 검색 URL/셀렉터 모두 미검증 추정치입니다.
+- 자동화된 테스트 스위트가 없습니다 (Stage별 monkeypatch 검증 스크립트만 있음,
+  "개발 환경 / 커맨드" 참고).
 - 회사별 자기소개서 커스텀 문항은 자동으로 못 채웁니다 (의도된 제약).
+- 인증이 최소 구성입니다 (시딩 유저 1명 + 서명 쿠키, OAuth/CSRF/레이트리밋
+  없음) - 로컬호스트 전용 단계이므로 지금은 괜찮지만 클라우드에 노출하기
+  전에 반드시 강화해야 합니다.
+- 헤드풀 브라우저 로그인(`start_login`/`login`)은 FastAPI 서버(또는 CLI)와
+  사용자가 같은 머신에 있을 때만 동작합니다 - 원격 배포 시 다른 방식(원격
+  브라우저 스트리밍 또는 수동 쿠키 export)이 필요합니다. 아직 풀지 않은
+  알려진 한계입니다.
+- 클라우드 배포(Postgres, 실제 호스팅, HTTPS, 오브젝트 스토리지)는 다음
+  단계로 미뤄뒀습니다 - 지금은 로컬 SQLite + 로컬 파일시스템 세션/스크린샷
+  저장입니다.
