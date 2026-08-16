@@ -7,11 +7,14 @@ platform 문자열을 보고 여기 registry에서 알맞은 어댑터를 골라
 
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Optional
 
 from playwright.sync_api import Page
+
+_DATA_DIR = Path(os.environ.get("DATA_DIR", "./data"))
 
 
 class PlatformAdapter(ABC):
@@ -24,9 +27,9 @@ class PlatformAdapter(ABC):
         screenshot_dir: Optional[str] = None,
     ) -> None:
         self.user_id = user_id
-        self.storage_state_dir = Path(storage_state_dir or "./data/sessions") / user_id
+        self.storage_state_dir = Path(storage_state_dir or _DATA_DIR / "sessions") / user_id
         self.storage_state_dir.mkdir(parents=True, exist_ok=True)
-        self._screenshot_dir = Path(screenshot_dir or "./data/screenshots") / user_id
+        self._screenshot_dir = Path(screenshot_dir or _DATA_DIR / "screenshots") / user_id
         self._screenshot_dir.mkdir(parents=True, exist_ok=True)
 
     @property
