@@ -13,25 +13,32 @@ Send()로 "run_platform" 노드를 하나씩 병렬로 띄운다.
 액션이며(오늘의 approve-batch/run-executor 2단계 흐름과 동일), 배치 승인이
 자동으로 이 그래프를 트리거하지 않는다.
 
-동시 실행 검증 (및 정정): Stage 2에서 독립 스크립트(`asyncio.run()` 최상위)로
-쟀을 때는 sync Playwright 노드가 `ainvoke()` 아래에서도 문제없이, 그리고 병렬로
-동작하는 것처럼 보였다 (4개 플랫폼 1초 sleep이 ~1초). 하지만 실제 uvicorn/FastAPI
-이벤트 루프 안에서 WebSocket 요청으로 이 그래프를 트리거해보니
-`playwright._impl._errors.Error: It looks like you are using Playwright Sync
-API inside the asyncio loop`가 실제로 발생했다 - LangGraph가 sync 노드를
-스레드풀로 내보내는 방식이 호출 컨텍스트(독립 스크립트 vs 이미 떠 있는 이벤트
-루프)에 따라 달라지는 것으로 보인다. 계획 문서가 미리 준비해둔 폴백대로,
+동시 실행 검증 (및 정정, 두 차례): Stage 2에서 독립 스크립트(`asyncio.run()`
+최상위)로 쟀을 때는 sync Playwright 노드가 `ainvoke()` 아래에서도 문제없이,
+그리고 병렬로 동작하는 것처럼 보였다 (4개 플랫폼 1초 sleep이 ~1초). 하지만
+실제 uvicorn/FastAPI 이벤트 루프 안에서 WebSocket 요청으로 이 그래프를
+트리거해보니 `playwright._impl._errors.Error: It looks like you are using
+Playwright Sync API inside the asyncio loop`가 실제로 발생했다. 1차 수정으로
 `run_executor()`가 `app.ainvoke()`를 직접 쓰는 대신 `asyncio.to_thread()`로
-동기 `app.invoke()` 전체를 완전히 분리된 스레드에서 돌리도록 바꿨다 - 이미
-`executor.start_login()`/`confirm_login()`이 `asyncio.to_thread`로 감싸져서
-문제없이 동작하는 것과 같은 패턴이다. 그래프 노드 코드(`_run_platform_node`
-등) 자체는 무수정이고, sync `invoke()`도 Send() 팬아웃 시 스레드풀을 쓰므로
-플랫폼별 병렬성은 그대로 유지된다 (아래에서 재검증).
+동기 `app.invoke()` 전체를 감싸도록 바꿨는데, 이때는 "asyncio.to_thread면
+안전하다"고 결론 내렸다 - 이 결론도 틀렸다는 게 나중에 드러났다.
+
+실제 사용 중 두 번째로 겪은 문제: `asyncio.to_thread()`의 기본 스레드풀은
+스레드를 재사용한다. `src/agents/executor.py`의 `start_login()`이 아직
+`confirm_login()`을 못 받아 Playwright 인스턴스가 열린 채로 남아있는 동안,
+다른 Playwright 호출(이 그래프의 `run_executor()`든 또 다른 `start_login()`
+이든)이 같은 스레드풀에서 그 스레드를 재사용하게 되면, 그 스레드에 이미 붙어
+있는(아직 안 끝난) Playwright 내부 이벤트 루프와 충돌해서 같은 에러가 다시
+난다. 그래서 `asyncio.to_thread()`를 아예 걷어내고, 매번 완전히 새
+`threading.Thread`를 만드는 `src/async_utils.py`의 `run_in_fresh_thread()`로
+바꿨다 - Playwright를 건드리는 모든 async 진입점(`src/api/routers/platforms.py`,
+`src/chat/tools.py`, 그리고 여기)이 전부 이걸 쓴다. 그래프 노드 코드
+(`_run_platform_node` 등) 자체는 무수정이고, sync `invoke()`도 Send() 팬아웃
+시 스레드풀을 쓰므로 플랫폼별 병렬성은 그대로 유지된다 (아래에서 재검증).
 """
 
 from __future__ import annotations
 
-import asyncio
 import operator
 from typing import Annotated, Optional, TypedDict
 
@@ -39,6 +46,7 @@ from langgraph.graph import END, StateGraph
 from langgraph.types import Send
 
 from ..agents.platform_agent import PlatformAgent
+from ..async_utils import run_in_fresh_thread
 from ..db import queue_repo
 
 
@@ -116,5 +124,5 @@ async def run_executor(
             }
         )
 
-    out = await asyncio.to_thread(_invoke_sync)
+    out = await run_in_fresh_thread(_invoke_sync)
     return out.get("results", [])

@@ -66,21 +66,29 @@ def login(user_id: str, platform: str) -> None:
 
 def start_login(user_id: str, platform: str) -> tuple[str, str]:
     """헤드풀 브라우저를 띄우고 즉시 반환한다 (login()과 달리 blocking input()이
-    없다) - FastAPI 라우트가 asyncio.to_thread로 호출한다. 반환값은
+    없다) - FastAPI 라우트가 run_in_fresh_thread로 호출한다. 반환값은
     (token, login_url). 사용자가 그 브라우저 창에서 로그인을 마치면 웹 UI가
     confirm_login(token)을 호출해 세션을 저장한다.
 
-    브라우저 인스턴스는 이 호출 하나로 끝나지 않고 confirm_login()까지 살아있어야
-    하므로, `with sync_playwright()` 대신 start()/stop()으로 직접 생명주기를
-    관리하고 src/chat/login_sessions.py에 핸들을 보관해둔다."""
+    브라우저는 이 호출 하나로 끝나지 않고 confirm_login()까지(수 초~수십 분 뒤,
+    완전히 별개의 요청으로) 살아있어야 한다. Playwright 객체는 자신을 만든
+    스레드에서만 조작 가능하므로, 로그인 전용 LoginWorker(전담 스레드)를 하나
+    띄우고 그 안에서 브라우저를 연다 - confirm_login()도 같은 워커에 작업을
+    제출해서 항상 같은 스레드에서 Playwright를 건드리게 한다
+    (src/chat/login_sessions.py 참고)."""
     adapter = get_adapter(platform, user_id=user_id)
-    playwright = sync_playwright().start()
-    browser = playwright.chromium.launch(headless=False)
-    context = browser.new_context()
-    page = context.new_page()
-    page.goto(adapter.login_url())
+    worker = login_sessions.LoginWorker()
 
-    token = login_sessions.register(user_id, platform, playwright, browser, context, page)
+    def _open() -> tuple:
+        playwright = sync_playwright().start()
+        browser = playwright.chromium.launch(headless=False)
+        context = browser.new_context()
+        page = context.new_page()
+        page.goto(adapter.login_url())
+        return playwright, browser, context, page
+
+    playwright, browser, context, page = worker.submit(_open)
+    token = login_sessions.register(user_id, platform, worker, playwright, browser, context, page)
     return token, adapter.login_url()
 
 
@@ -90,22 +98,29 @@ def confirm_login(token: str) -> str:
 
     아직 로그인 페이지 그대로라면(_same_page) 실제로 로그인하지 않고 확인만
     누른 것으로 보고 에러를 던진다 - 이때는 토큰을 pop하지 않아서 같은 토큰으로
-    다시 확인할 수 있다 (login_sessions.peek 참고)."""
+    다시 확인할 수 있다 (login_sessions.peek 참고). 실제 storage_state 저장/닫기는
+    start_login()이 브라우저를 연 것과 같은 워커 스레드에 제출한다."""
     pending = login_sessions.peek(token)
     if pending is None:
         raise ValueError("유효하지 않거나 이미 처리된 로그인 토큰입니다.")
 
     adapter = get_adapter(pending.platform, user_id=pending.user_id)
-    if _same_page(pending.page.url, adapter.login_url()):
+    current_url = pending.worker.submit(lambda: pending.page.url)
+    if _same_page(current_url, adapter.login_url()):
         raise ValueError(
             "아직 로그인 페이지에 머물러 있습니다. 열린 브라우저 창에서 실제로 로그인을 "
             "마친 뒤(로그인 후 다른 페이지로 넘어간 게 보이면) 다시 확인해주세요."
         )
 
     login_sessions.pop(token)
-    pending.context.storage_state(path=str(adapter.storage_state_path))
-    pending.browser.close()
-    pending.playwright.stop()
+
+    def _finish() -> None:
+        pending.context.storage_state(path=str(adapter.storage_state_path))
+        pending.browser.close()
+        pending.playwright.stop()
+
+    pending.worker.submit(_finish)
+    pending.worker.stop()
     return str(adapter.storage_state_path)
 
 

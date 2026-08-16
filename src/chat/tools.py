@@ -20,6 +20,7 @@ import asyncio
 from typing import Any, Optional
 
 from ..agents import executor as executor_agent
+from ..async_utils import run_in_fresh_thread
 from ..db import queue_repo
 from ..graphs import executor_graph, ingest_graph
 from . import browser_explore, profile_interview
@@ -219,14 +220,14 @@ async def dispatch(name: str, tool_input: dict, *, user_id: str, conversation_id
         return {"results": results}
 
     if name == "start_login":
-        token, login_url = await asyncio.to_thread(
+        token, login_url = await run_in_fresh_thread(
             executor_agent.start_login, user_id, tool_input["platform"]
         )
         return {"token": token, "login_url": login_url}
 
     if name == "confirm_login":
         try:
-            path = await asyncio.to_thread(executor_agent.confirm_login, tool_input["token"])
+            path = await run_in_fresh_thread(executor_agent.confirm_login, tool_input["token"])
         except ValueError as exc:
             return {"error": str(exc)}
         return {"storage_state_path": path}
@@ -235,11 +236,11 @@ async def dispatch(name: str, tool_input: dict, *, user_id: str, conversation_id
         return await profile_interview.advance(user_id, conversation_id, tool_input.get("answer"))
 
     if name == "search_jobs":
-        return await asyncio.to_thread(
+        return await run_in_fresh_thread(
             browser_explore.search_jobs, user_id, tool_input["platform"], tool_input["query"]
         )
 
     if name == "open_job_posting":
-        return await asyncio.to_thread(browser_explore.open_job_posting, user_id, tool_input["url"])
+        return await run_in_fresh_thread(browser_explore.open_job_posting, user_id, tool_input["url"])
 
     return {"error": f"알 수 없는 툴: {name}"}
