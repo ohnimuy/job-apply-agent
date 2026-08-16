@@ -17,13 +17,25 @@ from playwright.sync_api import Page
 class PlatformAdapter(ABC):
     name: str = "base"
 
-    def __init__(self, storage_state_dir: str = "./data/sessions") -> None:
-        self.storage_state_dir = Path(storage_state_dir)
+    def __init__(
+        self,
+        user_id: str,
+        storage_state_dir: Optional[str] = None,
+        screenshot_dir: Optional[str] = None,
+    ) -> None:
+        self.user_id = user_id
+        self.storage_state_dir = Path(storage_state_dir or "./data/sessions") / user_id
         self.storage_state_dir.mkdir(parents=True, exist_ok=True)
+        self._screenshot_dir = Path(screenshot_dir or "./data/screenshots") / user_id
+        self._screenshot_dir.mkdir(parents=True, exist_ok=True)
 
     @property
     def storage_state_path(self) -> Path:
         return self.storage_state_dir / f"{self.name}.json"
+
+    @property
+    def screenshot_dir(self) -> Path:
+        return self._screenshot_dir
 
     def has_saved_session(self) -> bool:
         return self.storage_state_path.exists()
@@ -55,10 +67,10 @@ def register(adapter_cls: type[PlatformAdapter]) -> type[PlatformAdapter]:
     return adapter_cls
 
 
-def get_adapter(platform: str) -> PlatformAdapter:
+def get_adapter(platform: str, user_id: str) -> PlatformAdapter:
     if platform not in _REGISTRY:
         raise ValueError(
             f"'{platform}' 플랫폼 어댑터가 없습니다. 지원 목록: {list(_REGISTRY.keys())}. "
             "platforms/ 아래에 새 어댑터를 추가하고 등록해주세요."
         )
-    return _REGISTRY[platform]()
+    return _REGISTRY[platform](user_id=user_id)

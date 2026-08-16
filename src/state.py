@@ -43,6 +43,7 @@ ApplicationStatus = Literal[
 
 class GraphState(TypedDict, total=False):
     jd_input: JDInput
+    user_id: str  # 어느 유저의 요청인지 (src/db/* 조회/기록에 필요)
     platform: str
     jd_text: str  # 정규화된 JD 본문 (URL/이미지에서 추출된 결과 포함)
     company: str
@@ -51,4 +52,5 @@ class GraphState(TypedDict, total=False):
     draft: Draft
     queue_item_id: str
     status: ApplicationStatus
+    decision: str  # approval_gate의 interrupt() 재개값 ("approved" | "skipped")
     error: Optional[str]

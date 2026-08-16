@@ -8,19 +8,14 @@ Writer Agent의 결과물은 항상 queue_store에 'drafted' 상태로만 쌓이
 
 from __future__ import annotations
 
-import json
 import os
-from pathlib import Path
 from typing import Optional
 
 import anthropic
 
-from .. import queue_store
-from ..jd_ingest import normalize_jd_input
-from ..state import JDInput
+from ..db import profile_repo
 
 MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-5")
-PROFILE_PATH = Path(os.environ.get("PROFILE_PATH", "./profile/master_profile.md"))
 
 SYSTEM_PROMPT = """\
 당신은 한 명의 실제 구직자를 대신해서 채용공고(JD)를 검토하고, \
@@ -92,25 +87,19 @@ ANALYSIS_TOOL = {
 }
 
 
-def _load_profile_text() -> str:
-    if not PROFILE_PATH.exists():
-        raise FileNotFoundError(
-            f"마스터 프로필이 없습니다: {PROFILE_PATH}. "
-            "먼저 `python cli.py setup-profile` 을 실행해서 채워주세요."
-        )
-    text = PROFILE_PATH.read_text(encoding="utf-8")
-    if len(text.strip()) < 200:
-        raise ValueError(
-            "마스터 프로필이 너무 비어 있어요. 이 상태로 매칭하면 품질이 나빠집니다. "
-            "`python cli.py setup-profile` 로 먼저 채워주세요."
-        )
-    return text
+def _load_profile_text(user_id: str) -> str:
+    """사용자별 마스터 프로필을 DB에서 읽는다 (src/db/profile_repo.py).
+
+    이전에는 전역 PROFILE_PATH 파일 하나였지만, 서비스 재설계로 유저별 Profile
+    행으로 옮겼다 - 없거나 너무 짧을 때의 가드는 profile_repo가 그대로 갖고 있다."""
+    return profile_repo.get_profile_text(user_id)
 
 
 def run_writer_analysis(
     jd_text: Optional[str], image_block: Optional[dict], profile_text: str
 ) -> dict:
-    """Claude 호출 부분만 떼어낸 저수준 함수. graph.py의 writer_node에서도 재사용합니다."""
+    """Claude 호출 부분만 떼어낸 저수준 함수. src/graphs/ingest_graph.py의
+    writer 노드가 이 함수를 순수 함수 그대로 재사용합니다 (I/O는 호출자 책임)."""
     content: list[dict] = []
     if image_block is not None:
         content.append(image_block)
@@ -146,41 +135,3 @@ def run_writer_analysis(
 
     tool_use_block = next(b for b in response.content if b.type == "tool_use")
     return tool_use_block.input
-
-
-def analyze_and_draft(jd_input: JDInput, apply_url: Optional[str] = None) -> dict:
-    """JD 하나를 분석해서 초안을 만들고, 대기열에 'drafted' 상태로 추가합니다.
-
-    반환값에는 방금 만든 queue item의 id가 포함됩니다.
-    """
-    profile_text = _load_profile_text()
-    jd_text, image_block = normalize_jd_input(jd_input)
-
-    result = run_writer_analysis(jd_text, image_block, profile_text)
-
-    item_id = queue_store.add_item(
-        platform=jd_input.get("platform_hint") or result["platform_guess"],
-        company=result["company"],
-        job_title=result["job_title"],
-        jd_text=jd_text or "(이미지에서 추출)",
-        fit_score=result["fit_score"],
-        draft_resume_summary=result["resume_summary"],
-        draft_cover_letter=result["cover_letter"],
-        apply_url=apply_url or jd_input.get("url"),
-    )
-
-    result["queue_item_id"] = item_id
-    return result
-
-
-if __name__ == "__main__":
-    import sys
-
-    if len(sys.argv) < 2:
-        print("사용법: python -m src.agents.writer '<JD 텍스트 또는 URL>'")
-        sys.exit(1)
-
-    arg = sys.argv[1]
-    jd_input: JDInput = {"url": arg} if arg.startswith("http") else {"raw_text": arg}
-    out = analyze_and_draft(jd_input)
-    print(json.dumps(out, ensure_ascii=False, indent=2))

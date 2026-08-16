@@ -8,10 +8,10 @@
 나도 다른 플랫폼(원티드) 진행에는 영향이 없습니다.
 
 이 클래스 자체는 상태를 갖지 않습니다 (stateless) - 실제 상태는 전부
-queue_store(data/queue.json)에 있고, 그걸 platform으로 필터링해서 봅니다.
-그래서 매 사이클 새 인스턴스를 만들어도 문제없고, 여러 스레드에서 서로 다른
-PlatformAgent 인스턴스를 동시에 굴려도 안전합니다 (queue_store 쪽에 락이
-있어서 파일 쓰기 경합만 막아주면 됨).
+DB(src/db/queue_repo.py, user_id + platform으로 필터링)에 있습니다. 그래서 매
+사이클 새 인스턴스를 만들어도 문제없고, 여러 스레드에서 서로 다른 PlatformAgent
+인스턴스를 동시에 굴려도 안전합니다 (SQLite WAL + busy_timeout이 동시 쓰기를
+보호 - src/db/engine.py 참고).
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .. import queue_store
+from ..db import queue_repo
 from ..platforms.base import get_adapter
 from . import executor as executor_agent
 
@@ -34,16 +34,17 @@ class CycleResult:
 
 
 class PlatformAgent:
-    def __init__(self, platform: str):
+    def __init__(self, platform: str, user_id: str):
         self.platform = platform
+        self.user_id = user_id
         # 등록 안 된 플랫폼 이름이면(오타 등) 여기서 바로 에러 -
         # 브라우저 띄우고 나서 실패하는 것보다 훨씬 빨리 알 수 있음.
-        self.adapter = get_adapter(platform)
+        self.adapter = get_adapter(platform, user_id=user_id)
 
     def pending_count(self) -> int:
         """이번 사이클에서 처리할 approved 항목 수. 오케스트레이터가 이걸로
         '이 플랫폼 에이전트를 띄울 필요가 있는지'를 미리 판단합니다."""
-        return len(queue_store.list_items(status="approved", platform=self.platform))
+        return len(queue_repo.list_items(self.user_id, status="approved", platform=self.platform))
 
     def run_cycle(
         self,
@@ -61,6 +62,7 @@ class PlatformAgent:
         그 플랫폼만 확장할 수 있습니다.
         """
         details = executor_agent.run_approved(
+            user_id=self.user_id,
             platform=self.platform,
             resume_file_path=resume_file_path,
             dry_run=dry_run,

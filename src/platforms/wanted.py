@@ -125,9 +125,7 @@ class WantedAdapter(PlatformAdapter):
         return {"success": True, "message": "제출 완료.", "screenshot_path": shot}
 
     def _save_screenshot(self, page: Page, item_id: str, tag: str) -> str:
-        out_dir = Path("./data/screenshots")
-        out_dir.mkdir(parents=True, exist_ok=True)
-        path = out_dir / f"{item_id}_{tag}.png"
+        path = self.screenshot_dir / f"{item_id}_{tag}.png"
         try:
             page.screenshot(path=str(path))
         except Exception:

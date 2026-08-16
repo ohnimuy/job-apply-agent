@@ -17,14 +17,18 @@ from typing import Optional
 
 from playwright.sync_api import sync_playwright
 
-from .. import queue_store
+from ..db import queue_repo
 from ..platforms import jobkorea, linkedin, saramin, wanted  # noqa: F401  (import만으로 어댑터 등록됨)
 from ..platforms.base import get_adapter
 
 
-def login(platform: str) -> None:
-    """헤드풀 브라우저를 띄워서 사용자가 직접 로그인하게 하고, 세션을 저장."""
-    adapter = get_adapter(platform)
+def login(user_id: str, platform: str) -> None:
+    """헤드풀 브라우저를 띄워서 사용자가 직접 로그인하게 하고, 세션을 저장.
+
+    지금은 cli.py 전용의 블로킹 input() 흐름 그대로다 - 웹 서비스용 async
+    start_login()/confirm_login() 분리는 Stage 3에서 추가된다 (이 함수는
+    그대로 두고 병행)."""
+    adapter = get_adapter(platform, user_id=user_id)
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=False)
         context = browser.new_context()
@@ -39,6 +43,7 @@ def login(platform: str) -> None:
 
 
 def run_approved(
+    user_id: str,
     platform: Optional[str] = None,
     resume_file_path: Optional[str] = None,
     dry_run: bool = True,
@@ -51,7 +56,7 @@ def run_approved(
     건드리게 됩니다 (같은 항목을 두 에이전트가 동시에 처리하는 일은 없음).
     platform을 안 주면 기존처럼 전체를 순차 처리합니다 (하위 호환용).
     """
-    items = queue_store.list_items(status="approved", platform=platform)
+    items = queue_repo.list_items(user_id, status="approved", platform=platform)
     log_prefix = f"[{platform}]" if platform else ""
     if not items:
         print(f"{log_prefix} 승인된(approved) 항목이 없습니다.".strip())
@@ -60,7 +65,7 @@ def run_approved(
     results = []
     with sync_playwright() as p:
         for item in items:
-            adapter = get_adapter(item["platform"])
+            adapter = get_adapter(item["platform"], user_id=user_id)
             if not adapter.has_saved_session():
                 print(
                     f"{log_prefix} [{item['id']}] {item['platform']} 로그인 세션이 없습니다. "
@@ -85,9 +90,9 @@ def run_approved(
                 browser.close()
 
             if result["success"] and not dry_run:
-                queue_store.mark_submitted(item["id"])
+                queue_repo.mark_submitted(item["id"])
             elif not result["success"]:
-                queue_store.mark_failed(item["id"], result["message"])
+                queue_repo.mark_failed(item["id"], result["message"])
 
             print(f"{log_prefix} [{item['id']}] {item['company']} / {item['job_title']}: {result['message']}")
             results.append({"item_id": item["id"], "platform": item["platform"], **result})
