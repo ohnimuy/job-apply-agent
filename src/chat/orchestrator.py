@@ -29,7 +29,10 @@ SYSTEM_PROMPT = """\
    호출하세요. 스스로 판단해서 승인하지 마세요.
 2. 실제 제출 기본값은 dry-run: run_executor는 항상 dry_run=true로 먼저
    호출하세요. dry_run=false(실제 제출)는 사용자가 dry-run 결과를 보고
-   명시적으로 "진짜로 제출해줘" 같은 확인을 한 뒤에만 호출하세요.
+   명시적으로 "진짜로 제출해줘" 같은 확인을 한 뒤에만 호출하세요. 이
+   확인은 프롬프트 지시로만 끝나지 않습니다 - 사용자가 이번 턴에 그런
+   확인 문구를 직접 입력하지 않았다면 dry_run=false로 호출해도 코드가
+   자동으로 dry-run으로 되돌립니다.
 3. 자동 크롤링 금지: search_jobs/open_job_posting은 사용자가 이번 턴에
    명시적으로 요청했을 때만 호출하세요. 스스로 반복 호출하거나, 사용자 요청
    없이 새 공고를 찾으러 다니지 마세요.
@@ -55,6 +58,56 @@ update_profile_freeform은 그 이후 아무 때나 쓰는 수시 업데이트�
 """
 
 
+_COMPACT_CHAR_THRESHOLD = 60_000
+
+
+def _is_real_user_turn(message: dict) -> bool:
+    """도구 결과(tool_result)가 아니라 사람이 직접 입력한 새 메시지인지 확인.
+
+    Anthropic Messages API는 tool_use 블록 뒤에 반드시 대응하는 tool_result가
+    와야 하므로, 아무 지점에서나 잘라내면 시퀀스가 깨진다. "진짜 사용자 턴"의
+    시작점에서만 잘라야 항상 유효한 시퀀스가 남는다 - run_turn()이 매 턴
+    시작에 append_message(..., "user", [{"type": "text", ...}])로 만드는
+    메시지가 정확히 이 지점이다."""
+    if message.get("role") != "user":
+        return False
+    content = message.get("content")
+    if not isinstance(content, list):
+        return False
+    return not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+
+
+def _compact_messages(messages: list[dict]) -> list[dict]:
+    """오래된 메시지를 트리밍해서 컨텍스트가 무한정 커지지 않게 한다.
+
+    DB에 저장하는 전체 이력(chat_repo.append_message)은 그대로 유지된다 -
+    압축은 이번 API 호출에 보낼 messages 지역 변수에만 적용된다."""
+    total = sum(len(json.dumps(m, ensure_ascii=False, default=str)) for m in messages)
+    if total <= _COMPACT_CHAR_THRESHOLD:
+        return messages
+
+    target = _COMPACT_CHAR_THRESHOLD // 2
+    running = 0
+    keep_from = None
+    for i in range(len(messages) - 1, -1, -1):
+        running += len(json.dumps(messages[i], ensure_ascii=False, default=str))
+        if running >= target and _is_real_user_turn(messages[i]):
+            keep_from = i
+            break
+
+    if not keep_from:
+        return messages  # 안전한 절단 지점을 못 찾음 - 자르지 않음
+
+    dropped = keep_from
+    kept = list(messages[keep_from:])
+    notice = {
+        "type": "text",
+        "text": f"[참고: 이전 대화 {dropped}개 메시지는 컨텍스트 절약을 위해 생략되었습니다.]",
+    }
+    kept[0] = {**kept[0], "content": [notice] + list(kept[0]["content"])}
+    return kept
+
+
 async def run_turn(
     *, user_id: str, conversation_id: str, user_text: str, graph: Any
 ) -> AsyncIterator[dict]:
@@ -74,6 +127,7 @@ async def run_turn(
     client = anthropic.AsyncAnthropic()
 
     while True:
+        messages = _compact_messages(messages)
         response = await client.messages.create(
             model=MODEL,
             max_tokens=4096,
@@ -103,6 +157,7 @@ async def run_turn(
                 user_id=user_id,
                 conversation_id=conversation_id,
                 graph=graph,
+                user_text=user_text,
             )
             yield {"type": "tool_result", "name": block["name"], "result": result}
             tool_results.append(

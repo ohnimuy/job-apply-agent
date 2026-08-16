@@ -9,9 +9,22 @@ tool-use 패턴). 툴 디스패치는 같은 프로세스 내 직접 함수 호�
 반영, src/chat/orchestrator.py의 시스템 프롬프트에도 명시됨):
 - approve_batch/skip_items만 drafted 상태를 바꿀 수 있고, 반드시
   ingest_graph.resume_ingest()를 거친다 (상태 직접 수정 없음).
-- run_executor의 dry_run 기본값은 True.
+- run_executor의 dry_run 기본값은 True. **`dry_run=false`는 모델이 만든
+  tool_input만 믿지 않고, 이번 턴에 사람이 실제로 입력한 원문
+  (`user_text`)에 명시적 확인 문구가 있는지를 코드로 직접 검사한다**
+  (`_user_confirmed_live_submission()`) - 2026-08-17 learn-claude-code의
+  s03(권한) 챕터 "안전장치를 모델 신뢰에만 맡기면 안 된다"를 참고해
+  추가한 코드 레벨 게이트. 확인 문구가 없으면 조용히 실패시키지 않고
+  dry-run으로 강등해서 실행하고 `warning`을 결과에 담아 돌려준다.
 - search_jobs/open_job_posting은 그 턴에 사용자가 명시적으로 요청했을 때만
   호출되어야 한다 - 오케스트레이터가 스스로 반복 호출하면 안 된다.
+
+위험한 툴 실행 전 체크(`_user_confirmed_live_submission` 같은)는 지금은
+`run_executor` 분기 상단에서 직접 호출하는 방식으로만 있다 - 위험한 툴이
+하나뿐이라 별도 훅 레지스트리(PreToolUse 이벤트 목록 등)를 만들진 않았다.
+나중에 이런 체크가 필요한 툴이 늘어나면(예: 프로필 삭제 같은 되돌리기
+힘든 툴) 이름 있는 `_check_*` 함수를 분기 상단에서 호출하는 이 패턴을
+레지스트리로 승격하는 걸 고려하라.
 """
 
 from __future__ import annotations
@@ -93,7 +106,9 @@ TOOLS: list[dict] = [
         "description": (
             "approved 상태 항목들을 플랫폼별로 병렬 제출합니다. dry_run=true(기본값)이면 "
             "실제 제출 버튼은 누르지 않고 스크린샷만 남깁니다. dry_run=false는 사용자가 "
-            "dry-run 결과를 확인하고 명시적으로 실제 제출을 요청했을 때만 쓰세요."
+            "dry-run 결과를 확인하고 명시적으로 실제 제출을 요청했을 때만 쓰세요 - 사용자가 "
+            "이번 턴에 '진짜로 제출해줘' 같은 확인 문구를 직접 입력하지 않았다면 dry_run=false "
+            "로 호출해도 코드가 자동으로 dry-run으로 되돌립니다."
         ),
         "input_schema": {
             "type": "object",
@@ -200,7 +215,28 @@ TOOLS: list[dict] = [
 ]
 
 
-async def dispatch(name: str, tool_input: dict, *, user_id: str, conversation_id: str, graph: Any) -> dict:
+_LIVE_CONFIRMATION_PHRASES = [
+    "진짜로 제출",
+    "정말로 제출",
+    "실제로 제출",
+    "진짜 제출",
+    "정말 제출",
+    "실제 제출",
+]
+
+
+def _user_confirmed_live_submission(user_text: str) -> bool:
+    """이번 턴에 사람이 실제로 입력한 원문(user_text)에 명시적 확인 문구가 있는지 확인.
+
+    tool_input(모델이 만든 값)을 신뢰하는 대신, 모델이 조작할 수 없는 원문
+    텍스트를 코드로 직접 검사한다 - "안전장치를 모델 신뢰에만 맡기면 안
+    된다"는 원칙의 최소 구현."""
+    return any(phrase in user_text for phrase in _LIVE_CONFIRMATION_PHRASES)
+
+
+async def dispatch(
+    name: str, tool_input: dict, *, user_id: str, conversation_id: str, graph: Any, user_text: str
+) -> dict:
     if name == "add_jd":
         if not tool_input.get("url") and not tool_input.get("raw_text"):
             return {"error": "url 또는 raw_text 중 하나는 있어야 합니다."}
@@ -236,10 +272,21 @@ async def dispatch(name: str, tool_input: dict, *, user_id: str, conversation_id
         return {"skipped": target_ids}
 
     if name == "run_executor":
+        requested_dry_run = tool_input.get("dry_run", True)
+        if not requested_dry_run and not _user_confirmed_live_submission(user_text):
+            results = await executor_graph.run_executor(
+                user_id, platforms=tool_input.get("platforms"), dry_run=True
+            )
+            return {
+                "results": results,
+                "warning": (
+                    "실제 제출(dry_run=false)은 사용자가 이번 턴에 '진짜로 제출해줘' 같은 "
+                    "확인 문구를 직접 입력했을 때만 허용됩니다. 이번 요청은 dry-run으로 "
+                    "강등되어 실행되었습니다."
+                ),
+            }
         results = await executor_graph.run_executor(
-            user_id,
-            platforms=tool_input.get("platforms"),
-            dry_run=tool_input.get("dry_run", True),
+            user_id, platforms=tool_input.get("platforms"), dry_run=requested_dry_run
         )
         return {"results": results}
 

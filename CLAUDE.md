@@ -63,7 +63,13 @@ ledger)을 구조화하고, JD gaps를 근거로 에이전트가 원장을 계�
    `executor_graph.run_executor`, CLI의 `run-executor`, `POST /executor/run`,
    채팅의 `run_executor` 툴 모두 기본이 dry-run이고, 실제 제출은 명시적 동의
    (CLI `--live` + confirm, 채팅 오케스트레이터의 명시적 확인 턴)가 있어야만
-   일어납니다. 이 기본값을 바꾸지 마세요.
+   일어납니다. 이 기본값을 바꾸지 마세요. **채팅 경로는 이 원칙이 시스템
+   프롬프트 문구뿐 아니라 코드로도 강제됩니다** (2026-08-17 추가) -
+   `src/chat/tools.py`의 `_user_confirmed_live_submission()`이 모델이 만든
+   `tool_input`이 아니라 이번 턴에 사람이 실제로 입력한 원문(`user_text`)에
+   "진짜로 제출" 같은 명시적 확인 문구가 있는지 직접 검사하고, 없으면
+   `dry_run=false` 요청도 조용히 dry-run으로 강등합니다 - 모델이 시스템
+   프롬프트를 무시하거나 착각해도 코드 레벨에서 막힙니다.
 
 ## 개발 환경 / 커맨드
 
@@ -314,13 +320,32 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   `update_profile_freeform`으로 반영하라는 가이드가 추가됐습니다 (스스로
   지어내거나 먼저 나서서 고치러 가지 않는다는 제약도 함께 명시 - 실제 채팅
   테스트로 이 가이드에 따라 자연스럽게 툴을 호출하는 것까지 확인함).
+  같은 날, `github.com/shareAI-lab/learn-claude-code`(에이전트 하네스
+  교육 자료)의 s01/s03/s04/s08 챕터를 참고해 두 가지를 더 추가했습니다:
+  (1) `_is_real_user_turn()`/`_compact_messages()` - `run_turn()`의 루프
+  안에서 매 `client.messages.create()` 호출 직전에 대화 이력이
+  `_COMPACT_CHAR_THRESHOLD`(6만자)를 넘으면 오래된 메시지를 트리밍합니다.
+  **반드시 "진짜 사용자 턴"(도구 결과가 아닌, 사람이 직접 입력한 새
+  메시지) 시작점에서만 잘라야** Anthropic API의 tool_use/tool_result 페어링
+  요구사항이 안 깨집니다 - 아무 지점에서나 자르면 400 에러가 납니다. DB에
+  저장하는 전체 이력(`chat_repo`)은 그대로 두고, Claude에 보내는 지역
+  `messages` 변수만 압축합니다. (2) `run_turn()`이 `chat_tools.dispatch()`
+  에 `user_text`(이번 턴 사용자 원문)를 넘기기 시작했습니다 - 아래 `tools.py`
+  항목의 dry_run 게이트가 이 값을 씁니다.
 - `tools.py` — 툴 스키마(`writer.ANALYSIS_TOOL`과 같은 패턴) + `dispatch()`.
   `approve_batch`/`skip_items`는 항상 `status=="drafted"`로 먼저 필터링한
   뒤 `ingest_graph.resume_ingest()`를 거칩니다 (REST 레이어와 같은 안전장치).
   `update_profile`(최초 인터뷰 전용)과 `update_profile_freeform`(그 이후
   수시 업데이트용 - 대화 중 언급된 새 정보나 JD gaps에 대한 답변)이 분리되어
   있습니다. `profile_status`는 현재 원장 요약+gaps를 조회합니다
-  (`find_ledger_gaps` 재사용).
+  (`find_ledger_gaps` 재사용). `dispatch()`는 `user_text` 인자를 필수로
+  받습니다(2026-08-17 추가) - `run_executor` 분기가
+  `_user_confirmed_live_submission(user_text)`로 "모델이 만든 tool_input"이
+  아니라 "사람이 이번 턴에 실제로 입력한 원문"에 명시적 확인 문구가 있는지
+  코드로 직접 검사합니다 (원칙 4 참고). 위험한 툴이 하나뿐이라 별도 훅
+  레지스트리(`PreToolUse` 이벤트 목록 같은 것)는 아직 만들지 않았고, 이
+  분기 상단 체크 패턴을 그대로 씁니다 - 위험한 툴이 더 늘어나면 레지스트리로
+  승격을 고려하라고 모듈 docstring에 남겨뒀습니다.
 - `browser_explore.py` — `search_jobs()`/`open_job_posting()`. 원칙 2번의
   범위 조정으로 추가된 기능 - Playwright 기반(claude-in-chrome 아님, 백엔드
   헤드리스 프로세스가 독립적으로 호출 못 하는 도구라서). `search_jobs`의
