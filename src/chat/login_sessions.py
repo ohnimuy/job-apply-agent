@@ -13,7 +13,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Optional
 
-from playwright.sync_api import Browser, BrowserContext, Playwright
+from playwright.sync_api import Browser, BrowserContext, Page, Playwright
 
 
 @dataclass
@@ -23,17 +23,29 @@ class PendingLogin:
     playwright: Playwright
     browser: Browser
     context: BrowserContext
+    page: Page
 
 
 _PENDING: dict[str, PendingLogin] = {}
 
 
 def register(
-    user_id: str, platform: str, playwright: Playwright, browser: Browser, context: BrowserContext
+    user_id: str,
+    platform: str,
+    playwright: Playwright,
+    browser: Browser,
+    context: BrowserContext,
+    page: Page,
 ) -> str:
     token = uuid.uuid4().hex
-    _PENDING[token] = PendingLogin(user_id, platform, playwright, browser, context)
+    _PENDING[token] = PendingLogin(user_id, platform, playwright, browser, context, page)
     return token
+
+
+def peek(token: str) -> Optional[PendingLogin]:
+    """confirm_login()이 실제 로그인 여부를 확인하기 전까지는 pop하지 않는다 -
+    검증에 실패하면 같은 토큰으로 다시 시도할 수 있어야 한다."""
+    return _PENDING.get(token)
 
 
 def pop(token: str) -> Optional[PendingLogin]:

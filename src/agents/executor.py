@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from typing import Optional
+from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
 
@@ -21,6 +22,19 @@ from ..chat import login_sessions
 from ..db import queue_repo
 from ..platforms import jobkorea, linkedin, saramin, wanted  # noqa: F401  (import만으로 어댑터 등록됨)
 from ..platforms.base import get_adapter
+
+
+def _same_page(url_a: str, url_b: str) -> bool:
+    """두 URL이 사실상 같은 페이지인지 (쿼리스트링/해시는 무시하고 비교).
+
+    로그인 성공 여부를 완벽하게 검증할 방법은 없다 (플랫폼마다 로그인 성공
+    표식이 다르고, 아직 셀렉터를 검증하지 않았음 - wanted.py와 같은 미검증
+    추정치 범주). 최소한의 안전장치로 "여전히 로그인 페이지에 머물러 있는가"만
+    확인한다 - 로그인에 성공하면 보통 다른 페이지로 리다이렉트되기 때문에,
+    아직 로그인 페이지 그대로라면 사용자가 실제로 로그인하지 않고 확인만 누른
+    것일 가능성이 높다."""
+    a, b = urlsplit(url_a), urlsplit(url_b)
+    return (a.scheme, a.netloc, a.path.rstrip("/")) == (b.scheme, b.netloc, b.path.rstrip("/"))
 
 
 def login(user_id: str, platform: str) -> None:
@@ -37,9 +51,14 @@ def login(user_id: str, platform: str) -> None:
         context = browser.new_context()
         page = context.new_page()
         page.goto(adapter.login_url())
-        input(
-            f"\n[{platform}] 브라우저에서 로그인을 마친 뒤, 이 터미널로 돌아와서 Enter를 누르세요...\n"
-        )
+        while True:
+            input(
+                f"\n[{platform}] 브라우저에서 로그인을 마친 뒤, 이 터미널로 돌아와서 Enter를 누르세요...\n"
+            )
+            if _same_page(page.url, adapter.login_url()):
+                print("아직 로그인 페이지에 머물러 있는 것 같습니다. 실제로 로그인을 마친 뒤 다시 Enter를 눌러주세요.")
+                continue
+            break
         context.storage_state(path=str(adapter.storage_state_path))
         browser.close()
     print(f"세션 저장 완료: {adapter.storage_state_path}")
@@ -61,18 +80,29 @@ def start_login(user_id: str, platform: str) -> tuple[str, str]:
     page = context.new_page()
     page.goto(adapter.login_url())
 
-    token = login_sessions.register(user_id, platform, playwright, browser, context)
+    token = login_sessions.register(user_id, platform, playwright, browser, context, page)
     return token, adapter.login_url()
 
 
 def confirm_login(token: str) -> str:
     """사용자가 브라우저에서 로그인을 마쳤다고 확인했을 때 호출. storage_state를
-    저장하고 브라우저를 닫는다. 반환값은 저장된 storage_state 경로."""
-    pending = login_sessions.pop(token)
+    저장하고 브라우저를 닫는다. 반환값은 저장된 storage_state 경로.
+
+    아직 로그인 페이지 그대로라면(_same_page) 실제로 로그인하지 않고 확인만
+    누른 것으로 보고 에러를 던진다 - 이때는 토큰을 pop하지 않아서 같은 토큰으로
+    다시 확인할 수 있다 (login_sessions.peek 참고)."""
+    pending = login_sessions.peek(token)
     if pending is None:
         raise ValueError("유효하지 않거나 이미 처리된 로그인 토큰입니다.")
 
     adapter = get_adapter(pending.platform, user_id=pending.user_id)
+    if _same_page(pending.page.url, adapter.login_url()):
+        raise ValueError(
+            "아직 로그인 페이지에 머물러 있습니다. 열린 브라우저 창에서 실제로 로그인을 "
+            "마친 뒤(로그인 후 다른 페이지로 넘어간 게 보이면) 다시 확인해주세요."
+        )
+
+    login_sessions.pop(token)
     pending.context.storage_state(path=str(adapter.storage_state_path))
     pending.browser.close()
     pending.playwright.stop()

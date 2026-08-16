@@ -6,6 +6,10 @@
   font-size: 13px;
 }
 
+.error-text {
+  color: var(--danger);
+}
+
 .center-screen {
   display: flex;
   align-items: center;
