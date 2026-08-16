@@ -1,13 +1,22 @@
 """원티드(wanted.co.kr) 어댑터.
 
 중요: 원티드는 SPA라 DOM 구조가 자주 바뀌고, 클래스명이 난독화되어 있습니다.
-아래 셀렉터들은 "이 정도 구조일 것"이라는 합리적인 추정치로 시작점을 잡아둔
-것이고, 실제로 쓰기 전에 반드시 본인 계정으로 한 번 dry_run으로 돌려보면서
-맞는지 확인해야 합니다. 셀렉터가 깨졌다면:
+APPLY_BUTTON_SELECTORS/SUBMIT_BUTTON_SELECTORS는 "이 정도 구조일 것"이라는
+합리적인 추정치로 시작점을 잡아둔 것이고, 실제로 쓰기 전에 반드시 본인
+계정으로 한 번 dry_run으로 돌려보면서 맞는지 확인해야 합니다. 셀렉터가
+깨졌다면:
 
     playwright codegen https://www.wanted.co.kr
 
 로 직접 클릭해보면서 실제 셀렉터를 뽑아 아래 상수들을 교체하세요.
+
+LOGIN_URL은 실제 브라우저로 직접 확인했습니다 (2026-08-17) - `www.wanted.co.kr
+/login`은 404였고(예전 값, 버그였음), 실제 로그인은 `www.wanted.co.kr`의
+"회원가입/로그인" 버튼을 눌러야 별도 도메인 `id.wanted.co.kr/login`(Wanted
+OneID, 카카오/애플/구글/이메일 로그인)으로 이동합니다. 쿼리스트링
+(`service`, `before_url`, `client_id` 등)은 매번 동적으로 붙지만 쿼리 없이
+`https://id.wanted.co.kr/login`만 열어도 같은 로그인 폼이 뜨는 것까지
+확인했습니다.
 
 이 어댑터는 '내 계정으로 로그인해서 저장해둔 세션'을 재사용하는 것 외에
 어떤 형태의 봇 탐지 우회(스텔스 플러그인, 지문 위장 등)도 시도하지 않습니다.
@@ -26,7 +35,7 @@ from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 from . import generic_filler
 from .base import PlatformAdapter, register
 
-LOGIN_URL = "https://www.wanted.co.kr/login"
+LOGIN_URL = "https://id.wanted.co.kr/login"
 
 # TODO: 실제 DOM 확인 후 필요하면 교체 (playwright codegen으로 확인 권장)
 APPLY_BUTTON_SELECTORS = [
