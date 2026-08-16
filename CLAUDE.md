@@ -320,6 +320,9 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   `update_profile_freeform`으로 반영하라는 가이드가 추가됐습니다 (스스로
   지어내거나 먼저 나서서 고치러 가지 않는다는 제약도 함께 명시 - 실제 채팅
   테스트로 이 가이드에 따라 자연스럽게 툴을 호출하는 것까지 확인함).
+  사용자가 이력서 URL을 주면 `import_resume_from_url`로 가져오라는 가이드도
+  같은 날 추가됐습니다 - 파일(PDF/DOCX)은 채팅으로 못 받으니 프로필 패널의
+  업로드 버튼을 안내하라는 것도 함께 명시.
   같은 날, `github.com/shareAI-lab/learn-claude-code`(에이전트 하네스
   교육 자료)의 s01/s03/s04/s08 챕터를 참고해 두 가지를 더 추가했습니다:
   (1) `_is_real_user_turn()`/`_compact_messages()` - `run_turn()`의 루프
@@ -338,7 +341,13 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   `update_profile`(최초 인터뷰 전용)과 `update_profile_freeform`(그 이후
   수시 업데이트용 - 대화 중 언급된 새 정보나 JD gaps에 대한 답변)이 분리되어
   있습니다. `profile_status`는 현재 원장 요약+gaps를 조회합니다
-  (`find_ledger_gaps` 재사용). `dispatch()`는 `user_text` 인자를 필수로
+  (`find_ledger_gaps` 재사용). `import_resume_from_url`(2026-08-17 추가)은
+  `src/resume_ingest.py`로 이력서 URL을 텍스트로 뽑아 `asyncio.to_thread`로
+  블로킹 `requests` 호출을 감싼 뒤(이벤트 루프 안 막으려고 - Playwright가
+  아니라 순수 HTTP라 `run_in_fresh_thread`/`LoginWorker`까지는 필요 없음)
+  `profile_interview.merge_freeform()`으로 넘깁니다 - 파일 업로드(PDF/DOCX)는
+  채팅 채널에 안 맞아서 REST(`routers/profile.py`의 `/profile/import-resume`)
+  로 따로 처리하고 이 툴은 URL 전용입니다. `dispatch()`는 `user_text` 인자를 필수로
   받습니다(2026-08-17 추가) - `run_executor` 분기가
   `_user_confirmed_live_submission(user_text)`로 "모델이 만든 tool_input"이
   아니라 "사람이 이번 턴에 실제로 입력한 원문"에 명시적 확인 문구가 있는지
@@ -378,11 +387,20 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
 - `schemas.py` — Pydantic 요청/응답 모델 (`requirements.txt`에는 있었지만
   실제로는 안 쓰이던 pydantic이 여기서 처음 실사용됨).
 - `routers/` — `auth`, `chat`(세션 관리 + WebSocket), `queue`(대기열
-  CRUD/JD 인입/승인/스킵, 전부 그래프 경유), `executor`(dry_run 기본 True),
+  CRUD/JD 인입/승인/스킵, 전부 그래프 경유 - `/queue/jd/image`가 JD 캡처
+  이미지 업로드의 기존 템플릿), `executor`(dry_run 기본 True),
   `platforms`(로그인 상태/시작/확인), `profile`(조회/수정 - `GET`은
   `{ledger, rendered_text, gaps}`를 반환, 프론트 원장 뷰어가 씀. `PUT`은
   구조만 맞춰 유지했고 이번 재설계에서 이 라우트를 호출하는 프론트 편집
-  UI는 만들지 않았습니다 - 원장 수정은 계속 채팅으로만).
+  UI는 만들지 않았습니다 - 원장 수정은 계속 채팅으로만. `POST
+  /profile/import-resume`(2026-08-17 추가)는 이력서 파일(PDF/DOCX/TXT)을
+  받아 `src/resume_ingest.py`로 텍스트를 뽑고 `merge_freeform()`으로 원장에
+  반영합니다 - `queue.py`의 `add_jd_image`와 같은 임시파일 패턴
+  (`UploadFile` → `tempfile.NamedTemporaryFile` → 처리 →
+  `finally`에서 `os.unlink()`). 파일은 WebSocket 채팅 채널에 안 맞아서
+  REST로만 처리하고, 이력서 URL 가져오기는 반대로 채팅 툴
+  (`import_resume_from_url`)로만 처리합니다 - 서로 다른 입력 경로라 UI/코드
+  경로를 분리해뒀습니다).
   `queue.py`의 스크린샷 엔드포인트는 `filename`에 `/`, `\`, `..`가 있으면
   400을 반환합니다 (path traversal 방지).
 
@@ -439,6 +457,25 @@ WAL + busy_timeout이 동시 쓰기 보호).
 
 무수정. JD 입력(URL/텍스트/이미지)을 정규화하는 순수 유틸.
 
+### `src/resume_ingest.py` (이력서 파일/URL → 텍스트 - 2026-08-17 신규)
+
+`jd_ingest.py`와 같은 역할(그 문서 하나를 텍스트로 바꾸는 것까지만) - 그
+뒤의 "원장에 반영"은 새로 안 만들고 `profile_interview.merge_freeform()`을
+그대로 씁니다. `extract_text_from_pdf_bytes()`(`pypdf`), `extract_text_from_
+docx_bytes()`(`python-docx`, 문단+표 셀 텍스트까지 - 이력서가 표 레이아웃을
+자주 씀), `extract_resume_text_from_file()`(확장자로 분기),
+`fetch_resume_text_from_url()`(URL이 `.pdf`/`.docx`로 끝나면 다운로드해서
+위 추출기로, 아니면 `jd_ingest.fetch_jd_text_from_url()`을 그대로 호출 -
+HTML 케이스 중복 구현 안 함). PDF/DOCX 판별은 URL 확장자만 본다(Content-Type
+스니핑 안 함) - 확장자 없는 다운로드 링크는 실패할 수 있음. 스캔 이미지
+PDF(텍스트 레이어 없음)는 빈 문자열이 추출됨 - OCR은 범위 밖. `requirements.txt`
+에 `pypdf`/`python-docx`가 이때 처음 추가됨.
+
+`fetch_resume_text_from_url()`은 Playwright 브라우저 자동화가 아니라
+`jd_ingest.fetch_jd_text_from_url()`과 같은 선상의 "사용자가 준 URL 하나를
+가져오는" 가벼운 `requests` 요청이라 CLAUDE.md 원칙 2(자동 크롤링 금지)의
+적용 대상이 아닙니다 - jd_ingest.py가 이미 하는 구분과 동일.
+
 ### `src/profile_schema.py` (이력 원장 스키마 - 2026-08-17 신규)
 
 `anthropic`을 import하지 않는 순수 Pydantic + stdlib 모듈. `CareerLedger`
@@ -484,7 +521,16 @@ WAL + busy_timeout이 동시 쓰기 보호).
 - `src/components/ProfilePanel.tsx` (2026-08-17 신규) — 사이드바 진입점
   버튼 + 읽기 전용 모달. `GET /profile`의 `rendered_text`/`gaps`를 그대로
   보여줍니다. 편집 폼 없음(원장 수정은 채팅으로만) - 이번 재설계 전까지
-  프론트엔드에 프로필 화면이 전혀 없었습니다.
+  프론트엔드에 프로필 화면이 전혀 없었습니다. 이력서 파일 업로드 입력도
+  같은 패널에 있습니다(`POST /profile/import-resume` 호출) - 숨긴
+  `<input type="file">`을 `display:none`이 아니라
+  `position:absolute;opacity:0` 방식으로 숨겨야 합니다 - `display:none`은
+  접근성 트리에서 요소 자체가 빠져서 스크린 리더뿐 아니라
+  chrome-devtools-mcp 같은 접근성 트리 기반 자동화 도구도 그 입력을 찾지
+  못합니다 (실제로 이 방식으로 바꾼 뒤에야 업로드 자동화 테스트가 됐음).
+  `client.ts`의 `requestMultipart()`(Content-Type 헤더를 아예 안 줘서
+  브라우저가 boundary를 자동으로 채우게 함)가 이 업로드에 씁니다 - 기존
+  `request()`는 JSON 전용이라 그대로 못 씀.
 - 상태관리는 `useState`+fetch뿐입니다 (Redux/라우터 없음, 한 페이지라 충분).
 
 ### `data/` (커밋하지 않음, `.gitignore`에 포함)

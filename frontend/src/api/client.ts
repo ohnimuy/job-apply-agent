@@ -19,6 +19,22 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   return (await res.json()) as T;
 }
 
+// request()와 달리 Content-Type을 지정하지 않는다 - 브라우저가 FormData를
+// 보고 boundary를 포함한 multipart/form-data 헤더를 자동으로 만든다. 직접
+// "multipart/form-data"를 지정하면 boundary가 빠져서 서버가 파싱하지 못한다.
+async function requestMultipart<T>(path: string, formData: FormData): Promise<T> {
+  const res = await fetch(`${API_BASE_URL}${path}`, {
+    method: "POST",
+    credentials: "include",
+    body: formData,
+  });
+  if (!res.ok) {
+    const detail = await res.json().catch(() => ({}));
+    throw new Error(detail.detail ?? `요청 실패 (${res.status})`);
+  }
+  return (await res.json()) as T;
+}
+
 export interface QueueItem {
   id: string;
   user_id: string;
@@ -97,6 +113,11 @@ export const api = {
   createChatSession: () => request<{ id: string }>("/chat/sessions", { method: "POST" }),
 
   getProfile: () => request<ProfileOut>("/profile"),
+  importResumeFile: (file: File) => {
+    const formData = new FormData();
+    formData.append("file", file);
+    return requestMultipart<ProfileOut>("/profile/import-resume", formData);
+  },
 
   listPlatforms: () => request<PlatformStatus[]>("/platforms"),
   startLogin: (platform: string) =>

@@ -37,6 +37,7 @@ from ..async_utils import run_in_fresh_thread
 from ..db import profile_repo, queue_repo
 from ..graphs import executor_graph, ingest_graph
 from ..profile_schema import find_ledger_gaps, render_ledger_as_text
+from .. import resume_ingest
 from . import browser_explore, profile_interview
 
 TOOLS: list[dict] = [
@@ -185,6 +186,19 @@ TOOLS: list[dict] = [
         "input_schema": {"type": "object", "properties": {}},
     },
     {
+        "name": "import_resume_from_url",
+        "description": (
+            "사용자가 이력서가 있는 URL(개인 사이트, PDF/DOCX 링크 등)을 알려주면 그 내용을 "
+            "읽어서 프로필(career ledger)에 반영합니다. 사용자가 명시적으로 URL을 주며 "
+            "이력서를 가져와달라고 요청했을 때만 호출하세요."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"url": {"type": "string", "description": "이력서 URL"}},
+            "required": ["url"],
+        },
+    },
+    {
         "name": "search_jobs",
         "description": (
             "사용자가 이번 턴에 명시적으로 요청했을 때만 호출하세요 (예: '원티드에서 백엔드 "
@@ -312,6 +326,13 @@ async def dispatch(
     if name == "profile_status":
         ledger = profile_repo.get_ledger(user_id)
         return {"rendered_text": render_ledger_as_text(ledger), "gaps": find_ledger_gaps(ledger)}
+
+    if name == "import_resume_from_url":
+        try:
+            text = await asyncio.to_thread(resume_ingest.fetch_resume_text_from_url, tool_input["url"])
+        except Exception as exc:  # noqa: BLE001 - 네트워크/파싱 실패를 사용자에게 그대로 알려줌
+            return {"error": f"이력서 URL을 가져오지 못했습니다: {exc}"}
+        return await profile_interview.merge_freeform(user_id, text)
 
     if name == "search_jobs":
         return await run_in_fresh_thread(
