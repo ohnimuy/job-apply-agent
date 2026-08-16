@@ -1,10 +1,15 @@
-import { useEffect, useRef, useState } from "react";
-import { WS_BASE_URL, type ChatEvent } from "../api/client";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import { api, WS_BASE_URL, type ChatEvent } from "../api/client";
 import { ApprovalPrompt } from "./ApprovalPrompt";
 
 interface ChatMessage {
   id: number;
   role: "user" | "assistant" | "tool";
+  text: string;
+}
+
+interface PendingAttachment {
+  filename: string;
   text: string;
 }
 
@@ -18,6 +23,9 @@ export function ChatWindow({ sessionId, onQueueChanged }: Props) {
   const [input, setInput] = useState("");
   const [pendingApprovalItemId, setPendingApprovalItemId] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
+  const [attachment, setAttachment] = useState<PendingAttachment | null>(null);
+  const [attaching, setAttaching] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const nextId = useRef(0);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -55,12 +63,42 @@ export function ChatWindow({ sessionId, onQueueChanged }: Props) {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, pendingApprovalItemId]);
 
+  async function attachFile(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = ""; // 같은 파일을 다시 선택해도 onChange가 또 발생하게
+    if (!file) return;
+
+    setAttaching(true);
+    setAttachError(null);
+    try {
+      const result = await api.extractAttachmentText(file);
+      setAttachment(result);
+    } catch (err) {
+      setAttachError(err instanceof Error ? err.message : "파일을 읽지 못했습니다.");
+    } finally {
+      setAttaching(false);
+    }
+  }
+
   function send() {
     const text = input.trim();
-    if (!text || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-    addMessage("user", text);
-    wsRef.current.send(text);
+    if ((!text && !attachment) || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+
+    // 채팅창에는 원문 첨부 텍스트를 그대로 도배하지 않고 파일명 칩만 보여준다.
+    const displayText = attachment ? `${text}${text ? "\n" : ""}📎 ${attachment.filename}` : text;
+    addMessage("user", displayText);
+
+    // 실제로 Claude에게 보내는 내용에는 첨부 파일 전문을 접어 넣는다 -
+    // 오케스트레이터의 SYSTEM_PROMPT가 "[첨부 파일: ...]" 형식을 보고
+    // update_profile_freeform으로 반영하도록 안내되어 있다.
+    const payload = attachment
+      ? `${text}${text ? "\n\n" : ""}[첨부 파일: ${attachment.filename}]\n${attachment.text}`
+      : text;
+    wsRef.current.send(payload);
+
     setInput("");
+    setAttachment(null);
+    setAttachError(null);
   }
 
   return (
@@ -88,12 +126,30 @@ export function ChatWindow({ sessionId, onQueueChanged }: Props) {
         )}
         <div ref={bottomRef} />
       </div>
+      {(attachment || attaching || attachError) && (
+        <div className="chat-attachment-row">
+          {attaching && <span className="muted small">파일 읽는 중...</span>}
+          {attachment && !attaching && (
+            <span className="attachment-chip">
+              📎 {attachment.filename}
+              <button className="attachment-chip-remove" onClick={() => setAttachment(null)}>
+                ✕
+              </button>
+            </span>
+          )}
+          {attachError && <span className="error-text small">{attachError}</span>}
+        </div>
+      )}
       <div className="chat-input-row">
+        <label className="attach-button" title="파일 첨부 (이력서 PDF/DOCX/TXT)">
+          <input type="file" accept=".pdf,.docx,.txt,.md" onChange={attachFile} disabled={attaching} />
+          📎
+        </label>
         <input
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && send()}
-          placeholder="메시지를 입력하세요"
+          placeholder="메시지를 입력하세요 (이력서 파일도 첨부할 수 있어요)"
         />
         <button onClick={send} disabled={!connected}>
           보내기

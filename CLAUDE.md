@@ -321,8 +321,15 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   지어내거나 먼저 나서서 고치러 가지 않는다는 제약도 함께 명시 - 실제 채팅
   테스트로 이 가이드에 따라 자연스럽게 툴을 호출하는 것까지 확인함).
   사용자가 이력서 URL을 주면 `import_resume_from_url`로 가져오라는 가이드도
-  같은 날 추가됐습니다 - 파일(PDF/DOCX)은 채팅으로 못 받으니 프로필 패널의
-  업로드 버튼을 안내하라는 것도 함께 명시.
+  같은 날 추가됐습니다. 파일 첨부(`ChatWindow.tsx`의 클립 버튼)가 접어
+  넣는 `[첨부 파일: ...]` 형식을 인식해서 `update_profile_freeform`으로
+  반영하되, 그 내용이 "텍스트를 추출하지 못했습니다" 안내 문구면(추출
+  실패/빈 결과) 툴을 호출하지 말고 사용자에게 자연스럽게 설명하라는
+  가이드도 있습니다 - 이 부분은 처음에 REST 레이어(`POST
+  /chat/attachments`)가 직접 422로 실패시키는 방식이었다가, "결국
+  LLM한테 보내야 하는데 왜 백엔드가 막냐"는 피드백을 받고 "REST는 항상
+  성공하고, 실패 여부 판단과 설명은 전부 Claude에게 맡긴다"로
+  바뀌었습니다 (`src/api/routers/chat.py` 참고).
   같은 날, `github.com/shareAI-lab/learn-claude-code`(에이전트 하네스
   교육 자료)의 s01/s03/s04/s08 챕터를 참고해 두 가지를 더 추가했습니다:
   (1) `_is_real_user_turn()`/`_compact_messages()` - `run_turn()`의 루프
@@ -345,9 +352,10 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   `src/resume_ingest.py`로 이력서 URL을 텍스트로 뽑아 `asyncio.to_thread`로
   블로킹 `requests` 호출을 감싼 뒤(이벤트 루프 안 막으려고 - Playwright가
   아니라 순수 HTTP라 `run_in_fresh_thread`/`LoginWorker`까지는 필요 없음)
-  `profile_interview.merge_freeform()`으로 넘깁니다 - 파일 업로드(PDF/DOCX)는
-  채팅 채널에 안 맞아서 REST(`routers/profile.py`의 `/profile/import-resume`)
-  로 따로 처리하고 이 툴은 URL 전용입니다. `dispatch()`는 `user_text` 인자를 필수로
+  `profile_interview.merge_freeform()`으로 넘깁니다 - URL 전용이고, 파일
+  첨부는 `ChatWindow.tsx`의 클립 버튼 + `routers/chat.py`의
+  `POST /chat/attachments`가 처리합니다 (별도 툴 없음 - 아래 참고).
+  `dispatch()`는 `user_text` 인자를 필수로
   받습니다(2026-08-17 추가) - `run_executor` 분기가
   `_user_confirmed_live_submission(user_text)`로 "모델이 만든 tool_input"이
   아니라 "사람이 이번 턴에 실제로 입력한 원문"에 명시적 확인 문구가 있는지
@@ -386,23 +394,51 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   인증 게이트입니다.
 - `schemas.py` — Pydantic 요청/응답 모델 (`requirements.txt`에는 있었지만
   실제로는 안 쓰이던 pydantic이 여기서 처음 실사용됨).
-- `routers/` — `auth`, `chat`(세션 관리 + WebSocket), `queue`(대기열
-  CRUD/JD 인입/승인/스킵, 전부 그래프 경유 - `/queue/jd/image`가 JD 캡처
-  이미지 업로드의 기존 템플릿), `executor`(dry_run 기본 True),
-  `platforms`(로그인 상태/시작/확인), `profile`(조회/수정 - `GET`은
-  `{ledger, rendered_text, gaps}`를 반환, 프론트 원장 뷰어가 씀. `PUT`은
-  구조만 맞춰 유지했고 이번 재설계에서 이 라우트를 호출하는 프론트 편집
-  UI는 만들지 않았습니다 - 원장 수정은 계속 채팅으로만. `POST
-  /profile/import-resume`(2026-08-17 추가)는 이력서 파일(PDF/DOCX/TXT)을
-  받아 `src/resume_ingest.py`로 텍스트를 뽑고 `merge_freeform()`으로 원장에
-  반영합니다 - `queue.py`의 `add_jd_image`와 같은 임시파일 패턴
-  (`UploadFile` → `tempfile.NamedTemporaryFile` → 처리 →
-  `finally`에서 `os.unlink()`). 파일은 WebSocket 채팅 채널에 안 맞아서
-  REST로만 처리하고, 이력서 URL 가져오기는 반대로 채팅 툴
-  (`import_resume_from_url`)로만 처리합니다 - 서로 다른 입력 경로라 UI/코드
-  경로를 분리해뒀습니다).
+- `routers/` — `auth`, `chat`(세션 관리 + WebSocket + `POST /chat/attachments`
+  - 아래 참고), `queue`(대기열 CRUD/JD 인입/승인/스킵, 전부 그래프 경유 -
+  `/queue/jd/image`가 파일 업로드 엔드포인트의 원조 템플릿:
+  `UploadFile` → `tempfile.NamedTemporaryFile` → 처리 → `finally`에서
+  `os.unlink()`), `executor`(dry_run 기본 True), `platforms`(로그인
+  상태/시작/확인), `profile`(조회/수정 - `GET`은 `{ledger, rendered_text,
+  gaps}`를 반환, 프론트 원장 뷰어가 씀. `PUT`은 구조만 맞춰 유지했고 이
+  라우트를 호출하는 프론트 편집 UI는 없습니다 - 원장 수정은 계속 채팅으로만).
   `queue.py`의 스크린샷 엔드포인트는 `filename`에 `/`, `\`, `..`가 있으면
   400을 반환합니다 (path traversal 방지).
+
+  **`POST /chat/attachments`(2026-08-17, 두 번 수정됨)** — 채팅에 첨부한
+  파일(이력서 등)에서 텍스트만 뽑아 `{filename, text}`로 돌려준다. DB
+  접근/병합 없음 - `chat_repo`에 아무것도 안 쓰고 프로필도 안 건드림.
+  처음엔 `POST /profile/import-resume`(업로드하면 백엔드가 바로
+  `merge_freeform()`까지 호출)로 만들었는데, 실사용 중 두 가지 문제가
+  드러나서 지금 형태로 바뀌었다: (1) 추출된 텍스트가 비어있어도(스캔
+  이미지 PDF 등) `merge_freeform()`이 "새 정보 없음"으로 조용히 원장을
+  그대로 반환해서, 사용자에게는 "성공했다는데 아무 일도 안 일어난"
+  것처럼 보이는 버그가 있었다. (2) 이 문제를 "추출 텍스트가 비어있으면
+  422로 실패시킨다"로 처음 고쳤더니, 사용자가 "파일도 결국 LLM한테
+  보내야 하는데 왜 백엔드가 중간에서 하드코딩된 규칙으로 막냐"고
+  지적했다 - 맞는 지적이라 **REST 레이어에서는 절대 실패시키지 않도록
+  다시 고쳤다**: 추출이 실패하거나 결과가 비었으면 그 사실을 설명하는
+  안내 문구(`_EXTRACTION_FAILED_NOTE`)를 `text`에 담아 200으로 돌려주고,
+  이 문구가 그대로 채팅 메시지에 실려 Claude에게 전달되어 Claude가
+  사용자에게 자연스럽게 설명하게 만들었다 (판단과 설명 둘 다 LLM에게
+  맡김 - "언제 실패로 볼지"를 백엔드가 미리 정의하지 않는다는 이 프로젝트
+  전체의 방향과도 일치). 파일 업로드는 이제 `ProfilePanel.tsx`가 아니라
+  `ChatWindow.tsx`의 클립(📎) 버튼에서 시작된다 - 아래 프론트엔드 섹션
+  참고.
+
+  **이어서 바로 발견된 세 번째 문제**: pypdf가 텍스트를 못 찾은 PDF를
+  "추출 실패"로 넘겨버렸는데, 사용자가 "그 파일 클로드(Claude.ai)는
+  읽던데 왜 이 앱은 못 읽냐"고 지적했다 - 스캔 이미지 PDF는 pypdf(순수
+  텍스트 레이어 파싱)로는 못 읽지만 Claude는 PDF를 네이티브 문서
+  타입으로 받아 필요하면 페이지를 이미지로도 해석(vision)하기 때문에
+  훨씬 강력하다. 그래서 pypdf 결과가 비어있고 확장자가 `.pdf`면
+  `resume_ingest.extract_pdf_text_via_claude()`로 한 번 더 시도하도록
+  추가했다 - PDF를 base64로 인코딩해 `{"type": "document", "source":
+  {"type": "base64", "media_type": "application/pdf", "data": ...}}`
+  콘텐츠 블록으로 Claude에게 직접 보낸다. `resume_ingest.py`에서 이
+  함수만 유일하게 `anthropic`을 import한다 (나머지는 순수 로컬
+  라이브러리). 실 API 호출로 이 document 콘텐츠 블록 메커니즘 자체가
+  정상 동작하는 것까지 확인함.
 
 ### `src/agents/writer.py`
 
@@ -467,9 +503,17 @@ docx_bytes()`(`python-docx`, 문단+표 셀 텍스트까지 - 이력서가 표 �
 `fetch_resume_text_from_url()`(URL이 `.pdf`/`.docx`로 끝나면 다운로드해서
 위 추출기로, 아니면 `jd_ingest.fetch_jd_text_from_url()`을 그대로 호출 -
 HTML 케이스 중복 구현 안 함). PDF/DOCX 판별은 URL 확장자만 본다(Content-Type
-스니핑 안 함) - 확장자 없는 다운로드 링크는 실패할 수 있음. 스캔 이미지
-PDF(텍스트 레이어 없음)는 빈 문자열이 추출됨 - OCR은 범위 밖. `requirements.txt`
+스니핑 안 함) - 확장자 없는 다운로드 링크는 실패할 수 있음. `requirements.txt`
 에 `pypdf`/`python-docx`가 이때 처음 추가됨.
+
+`extract_pdf_text_via_claude(data)`(2026-08-17, 첨부 파일 기능 직후 추가) -
+pypdf가 텍스트 레이어를 못 찾는 PDF(스캔 이미지 등)를 위한 대체 경로. PDF를
+base64로 인코딩해 Claude에게 `document` 콘텐츠 블록으로 직접 보낸다 - Claude는
+필요하면 페이지를 이미지로도 해석(vision)하므로 pypdf보다 훨씬 강력하게
+읽어낸다. `resume_ingest.py`에서 이 함수만 `anthropic`을 import한다(나머지는
+순수 로컬 라이브러리) - `routers/chat.py`의 `POST /chat/attachments`가
+pypdf 결과가 비어있고 확장자가 `.pdf`일 때만 이 함수를 호출한다(매번 API를
+쓰지 않음).
 
 `fetch_resume_text_from_url()`은 Playwright 브라우저 자동화가 아니라
 `jd_ingest.fetch_jd_text_from_url()`과 같은 선상의 "사용자가 준 URL 하나를
@@ -516,21 +560,30 @@ PDF(텍스트 레이어 없음)는 빈 문자열이 추출됨 - OCR은 범위 �
   이벤트에서 `add_jd`가 `status: "drafted"` 항목을 반환하면 그 자리에서
   `ApprovalPrompt`를 띄웁니다 (별도의 서버 푸시 `approval_prompt` 이벤트
   타입은 없음 - 프론트에서 기존 `tool_result` 이벤트로부터 유도).
+  **클립(📎) 버튼으로 파일 첨부**(2026-08-17 추가, 원래 `ProfilePanel.tsx`에
+  있던 업로드 버튼을 여기로 이전 - "파일도 결국 LLM한테 보내는 건데
+  다른 에이전트들처럼 채팅창 클립 아이콘이 낫지 않냐"는 피드백을 받고
+  옮김). 파일 선택 시 `api.extractAttachmentText()`로 즉시
+  `POST /chat/attachments`를 호출해 텍스트를 미리 뽑아 칩(`📎 파일명 ✕`)
+  으로 보여준다 - 채팅 WebSocket이 순수 문자열만 주고받으므로(JSON
+  아님), 보내기를 누르면 화면에는 파일명 칩만 보이는 채로 실제 전송
+  문자열에는 `{입력 텍스트}\n\n[첨부 파일: 파일명]\n{추출된 텍스트 전문}`
+  형태로 접어 넣어서 보낸다 - `chat.py`/`orchestrator.py` 시그니처는 하나도
+  안 바꿈. 숨긴 `<input type="file">`은 `display:none`이 아니라
+  `position:absolute;opacity:0`으로 숨겨야 한다 - `display:none`은 접근성
+  트리에서 요소 자체가 빠져서 스크린 리더뿐 아니라 chrome-devtools-mcp
+  같은 접근성 트리 기반 자동화 도구도 그 입력을 못 찾는다 (실제로 이
+  방식으로 바꾼 뒤에야 업로드 자동화 테스트가 됐음).
 - `src/components/{ApprovalPrompt,QueuePanel,LoginPanel}.tsx` — 승인/스킵
   버튼(REST 직접 호출), 대기열 카드, 플랫폼 로그인 상태/버튼.
-- `src/components/ProfilePanel.tsx` (2026-08-17 신규) — 사이드바 진입점
-  버튼 + 읽기 전용 모달. `GET /profile`의 `rendered_text`/`gaps`를 그대로
-  보여줍니다. 편집 폼 없음(원장 수정은 채팅으로만) - 이번 재설계 전까지
-  프론트엔드에 프로필 화면이 전혀 없었습니다. 이력서 파일 업로드 입력도
-  같은 패널에 있습니다(`POST /profile/import-resume` 호출) - 숨긴
-  `<input type="file">`을 `display:none`이 아니라
-  `position:absolute;opacity:0` 방식으로 숨겨야 합니다 - `display:none`은
-  접근성 트리에서 요소 자체가 빠져서 스크린 리더뿐 아니라
-  chrome-devtools-mcp 같은 접근성 트리 기반 자동화 도구도 그 입력을 찾지
-  못합니다 (실제로 이 방식으로 바꾼 뒤에야 업로드 자동화 테스트가 됐음).
-  `client.ts`의 `requestMultipart()`(Content-Type 헤더를 아예 안 줘서
-  브라우저가 boundary를 자동으로 채우게 함)가 이 업로드에 씁니다 - 기존
-  `request()`는 JSON 전용이라 그대로 못 씀.
+- `src/components/ProfilePanel.tsx` (2026-08-17 신규, 같은 날 파일 업로드
+  UI는 `ChatWindow.tsx`로 이전됨) — 사이드바 진입점 버튼 + 읽기 전용
+  모달. `GET /profile`의 `rendered_text`/`gaps`를 그대로 보여줍니다.
+  편집 폼 없음(원장 수정은 채팅으로만) - 이번 재설계 전까지 프론트엔드에
+  프로필 화면이 전혀 없었습니다.
+- `client.ts`의 `requestMultipart()`(Content-Type 헤더를 아예 안 줘서
+  브라우저가 boundary를 자동으로 채우게 함) - 기존 `request()`는 JSON
+  전용이라 그대로 못 씀. 지금은 `extractAttachmentText()` 하나가 씀.
 - 상태관리는 `useState`+fetch뿐입니다 (Redux/라우터 없음, 한 페이지라 충분).
 
 ### `data/` (커밋하지 않음, `.gitignore`에 포함)

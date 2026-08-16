@@ -113,10 +113,11 @@ export const api = {
   createChatSession: () => request<{ id: string }>("/chat/sessions", { method: "POST" }),
 
   getProfile: () => request<ProfileOut>("/profile"),
-  importResumeFile: (file: File) => {
+
+  extractAttachmentText: (file: File) => {
     const formData = new FormData();
     formData.append("file", file);
-    return requestMultipart<ProfileOut>("/profile/import-resume", formData);
+    return requestMultipart<{ filename: string; text: string }>("/chat/attachments", formData);
   },
 
   listPlatforms: () => request<PlatformStatus[]>("/platforms"),
