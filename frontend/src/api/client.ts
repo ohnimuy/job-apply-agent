@@ -5,6 +5,12 @@
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
 export const WS_BASE_URL = API_BASE_URL.replace(/^http/, "ws");
 
+// 세션 만료(401) 시 호출되는 전역 콜백. App.tsx에서 setLoggedIn(false)로 등록한다.
+let _onUnauthorized: (() => void) | null = null;
+export function setUnauthorizedHandler(fn: () => void) {
+  _onUnauthorized = fn;
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const res = await fetch(`${API_BASE_URL}${path}`, {
     ...options,
@@ -12,6 +18,9 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers: { "Content-Type": "application/json", ...(options.headers ?? {}) },
   });
   if (!res.ok) {
+    if (res.status === 401) {
+      _onUnauthorized?.();
+    }
     const detail = await res.json().catch(() => ({}));
     throw new Error(detail.detail ?? `요청 실패 (${res.status})`);
   }
@@ -99,6 +108,10 @@ export type ChatEvent =
   | { type: "done" };
 
 export const api = {
+  // 앱 시작 시 기존 쿠키 세션이 유효한지 확인한다.
+  // 유효하면 UserOut을 반환, 무효하면 401 → _onUnauthorized 콜백 호출.
+  me: () => request<{ id: string; email: string }>("/auth/me"),
+
   login: (email: string, password: string) =>
     request<{ id: string; email: string }>("/auth/login", {
       method: "POST",

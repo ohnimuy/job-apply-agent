@@ -4,11 +4,12 @@ OAuth/CSRF 없음, 로컬호스트 전용 단계에서만 이 정도로 충분).
 from __future__ import annotations
 
 import bcrypt
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy import select
 
 from ...db.engine import AsyncSessionLocal
 from ...db.models import User
+from ..deps import get_current_user_id
 from ..schemas import LoginRequest, UserOut
 from ..security import SESSION_COOKIE_NAME, SESSION_MAX_AGE, create_session_token
 
@@ -34,6 +35,17 @@ async def login(payload: LoginRequest, response: Response) -> UserOut:
         samesite="lax",
         max_age=SESSION_MAX_AGE,
     )
+    return UserOut(id=user.id, email=user.email)
+
+
+@router.get("/me", response_model=UserOut)
+async def me(user_id: str = Depends(get_current_user_id)) -> UserOut:
+    """현재 세션 쿠키가 유효한지 확인하고 유저 정보를 반환한다.
+    프론트엔드가 앱 시작 시 이 엔드포인트를 호출해 세션을 복구한다."""
+    async with AsyncSessionLocal() as session:
+        user = await session.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=401, detail="사용자를 찾을 수 없습니다.")
     return UserOut(id=user.id, email=user.email)
 
 

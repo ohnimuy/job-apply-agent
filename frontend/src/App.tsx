@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { api } from "./api/client";
+import { api, setUnauthorizedHandler } from "./api/client";
 import { ChatWindow } from "./components/ChatWindow";
 import { QueuePanel } from "./components/QueuePanel";
 import { LoginPanel } from "./components/LoginPanel";
@@ -53,15 +53,36 @@ function LoginScreen({ onLoggedIn }: { onLoggedIn: () => void }) {
 }
 
 export default function App() {
-  const [loggedIn, setLoggedIn] = useState(false);
+  // null = 세션 확인 중 (초기 로딩), false = 미로그인, true = 로그인됨
+  const [loggedIn, setLoggedIn] = useState<boolean | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
+
+  // 앱 최초 마운트 시 기존 쿠키 세션 복구 시도 + 전역 401 핸들러 등록
+  useEffect(() => {
+    // 세션 만료나 쿠키 삭제로 401이 오면 자동으로 로그인 화면으로 전환
+    setUnauthorizedHandler(() => {
+      setLoggedIn(false);
+      setSessionId(null);
+    });
+
+    // 이미 유효한 쿠키가 있으면 로그인 화면 없이 바로 진입
+    api
+      .me()
+      .then(() => setLoggedIn(true))
+      .catch(() => setLoggedIn(false));
+  }, []);
 
   useEffect(() => {
     if (loggedIn && !sessionId) {
       api.createChatSession().then((s) => setSessionId(s.id));
     }
   }, [loggedIn, sessionId]);
+
+  // 세션 확인 중 (쿠키 유효성 검사 전)
+  if (loggedIn === null) {
+    return <div className="muted center-screen">로딩 중...</div>;
+  }
 
   if (!loggedIn) {
     return <LoginScreen onLoggedIn={() => setLoggedIn(true)} />;
