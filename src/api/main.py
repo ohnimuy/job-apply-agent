@@ -16,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from ..checkpointer import open_checkpointer
 from ..db import bootstrap
 from ..graphs.ingest_graph import build_ingest_graph
-from .routers import auth, executor, platforms, profile, queue
+from .routers import auth, chat, executor, platforms, profile, queue
 
 FRONTEND_ORIGIN = os.environ.get("FRONTEND_ORIGIN", "http://localhost:5173")
 
@@ -47,6 +47,7 @@ def create_app() -> FastAPI:
     app.include_router(platforms.router)
     app.include_router(executor.router)
     app.include_router(profile.router)
+    app.include_router(chat.router)
 
     return app
 

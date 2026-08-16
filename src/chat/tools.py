@@ -1,0 +1,245 @@
+"""채팅 오케스트레이터가 호출하는 툴 정의 + 디스패치.
+
+cli.py의 커맨드들을 자연어 채팅으로 옮긴 것 - 각 툴은 Stage 1~3에서 이미 만든
+함수를 그대로 호출한다 (새 로직을 만들지 않음, writer.ANALYSIS_TOOL과 같은
+tool-use 패턴). 툴 디스패치는 같은 프로세스 내 직접 함수 호출이다 (내부 HTTP
+없음).
+
+경계 조건 (CLAUDE.md 4대 원칙 + 이번 세션에서 좁힌 크롤링 원칙 범위를 그대로
+반영, src/chat/orchestrator.py의 시스템 프롬프트에도 명시됨):
+- approve_batch/skip_items만 drafted 상태를 바꿀 수 있고, 반드시
+  ingest_graph.resume_ingest()를 거친다 (상태 직접 수정 없음).
+- run_executor의 dry_run 기본값은 True.
+- search_jobs/open_job_posting은 그 턴에 사용자가 명시적으로 요청했을 때만
+  호출되어야 한다 - 오케스트레이터가 스스로 반복 호출하면 안 된다.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any, Optional
+
+from ..agents import executor as executor_agent
+from ..db import queue_repo
+from ..graphs import executor_graph, ingest_graph
+from . import browser_explore, profile_interview
+
+TOOLS: list[dict] = [
+    {
+        "name": "add_jd",
+        "description": (
+            "채용공고(JD) 하나를 분석해서 초안을 만들고 대기열에 drafted 상태로 추가합니다. "
+            "url, raw_text 중 하나는 반드시 있어야 합니다. 아직 지원은 나가지 않습니다."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "JD 페이지 URL"},
+                "raw_text": {"type": "string", "description": "사용자가 붙여넣은 JD 본문"},
+                "platform_hint": {"type": "string", "description": "플랫폼 힌트 (예: wanted)"},
+            },
+        },
+    },
+    {
+        "name": "list_queue",
+        "description": "대기열 항목을 상태/플랫폼으로 필터링해서 조회합니다.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "description": "drafted/approved/submitted/failed/skipped 중 하나 (생략 가능)",
+                },
+                "platform": {"type": "string", "description": "플랫폼 이름 (생략 가능)"},
+            },
+        },
+    },
+    {
+        "name": "approve_batch",
+        "description": (
+            "drafted 상태 항목들을 approved로 승인합니다. 이게 유일한 배치 승인 게이트입니다 - "
+            "사용자가 명시적으로 승인 의사를 밝혔을 때만 호출하세요. ids를 생략하면 drafted 전부를 승인합니다."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "승인할 항목 id 목록 (생략하면 drafted 전부)",
+                },
+            },
+        },
+    },
+    {
+        "name": "skip_items",
+        "description": "drafted 상태 항목들을 skipped로 표시합니다 (지원 안 함).",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "건너뛸 항목 id 목록",
+                },
+            },
+            "required": ["ids"],
+        },
+    },
+    {
+        "name": "run_executor",
+        "description": (
+            "approved 상태 항목들을 플랫폼별로 병렬 제출합니다. dry_run=true(기본값)이면 "
+            "실제 제출 버튼은 누르지 않고 스크린샷만 남깁니다. dry_run=false는 사용자가 "
+            "dry-run 결과를 확인하고 명시적으로 실제 제출을 요청했을 때만 쓰세요."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "platforms": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "특정 플랫폼만 (생략하면 승인된 항목이 있는 플랫폼 전부)",
+                },
+                "dry_run": {"type": "boolean", "description": "기본 true. 실제 제출은 false."},
+            },
+        },
+    },
+    {
+        "name": "start_login",
+        "description": (
+            "특정 플랫폼 로그인을 위해 브라우저 창을 띄웁니다. 사용자가 그 창에서 로그인을 "
+            "마치면 confirm_login을 호출하세요."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"platform": {"type": "string", "description": "플랫폼 이름 (예: wanted)"}},
+            "required": ["platform"],
+        },
+    },
+    {
+        "name": "confirm_login",
+        "description": "사용자가 브라우저에서 로그인을 마쳤다고 확인했을 때 호출해 세션을 저장합니다.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"token": {"type": "string", "description": "start_login이 반환한 토큰"}},
+            "required": ["token"],
+        },
+    },
+    {
+        "name": "update_profile",
+        "description": (
+            "마스터 프로필 인터뷰를 진행합니다. 사용자가 프로필을 만들거나 갱신하고 싶다고 "
+            "하면 answer 없이 호출해서 첫 질문을 받으세요. 결과의 question을 사용자에게 그대로 "
+            "물어보고, 사용자가 답하면 그 답을 answer로 넣어 다시 호출하세요. done이 true가 되면 "
+            "저장이 끝난 것입니다."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "answer": {
+                    "type": "string",
+                    "description": "직전 질문에 대한 사용자 답변 (첫 호출은 생략)",
+                }
+            },
+        },
+    },
+    {
+        "name": "search_jobs",
+        "description": (
+            "사용자가 이번 턴에 명시적으로 요청했을 때만 호출하세요 (예: '원티드에서 백엔드 "
+            "찾아줘'). 지정한 플랫폼에서 저장된 로그인 세션으로 브라우저를 열어 사람처럼 검색해 "
+            "후보 공고 목록을 찾습니다. 스스로 반복 호출하거나 요청 없이 먼저 찾지 마세요."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "platform": {"type": "string", "description": "플랫폼 이름 (예: wanted)"},
+                "query": {"type": "string", "description": "검색어 (예: 백엔드 개발자)"},
+            },
+            "required": ["platform", "query"],
+        },
+    },
+    {
+        "name": "open_job_posting",
+        "description": (
+            "특정 공고 URL을 실제 브라우저로 열어 본문을 읽어옵니다 (JS 렌더링/로그인벽 때문에 "
+            "일반 텍스트 추출이 실패할 때 대체 경로)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"url": {"type": "string", "description": "공고 URL"}},
+            "required": ["url"],
+        },
+    },
+]
+
+
+async def dispatch(name: str, tool_input: dict, *, user_id: str, conversation_id: str, graph: Any) -> dict:
+    if name == "add_jd":
+        if not tool_input.get("url") and not tool_input.get("raw_text"):
+            return {"error": "url 또는 raw_text 중 하나는 있어야 합니다."}
+        jd_input = {k: v for k, v in tool_input.items() if v}
+        item_id = await ingest_graph.start_ingest(graph, user_id, jd_input)
+        return queue_repo.get_item(item_id)
+
+    if name == "list_queue":
+        return {
+            "items": queue_repo.list_items(
+                user_id, status=tool_input.get("status"), platform=tool_input.get("platform")
+            )
+        }
+
+    if name == "approve_batch":
+        ids: Optional[list[str]] = tool_input.get("ids")
+        if ids:
+            candidates = [queue_repo.get_item(i) for i in ids]
+            target_ids = [
+                c["id"] for c in candidates if c and c["user_id"] == user_id and c["status"] == "drafted"
+            ]
+        else:
+            target_ids = [i["id"] for i in queue_repo.list_items(user_id, status="drafted")]
+        await asyncio.gather(*[ingest_graph.resume_ingest(graph, i, "approved") for i in target_ids])
+        return {"approved": target_ids}
+
+    if name == "skip_items":
+        candidates = [queue_repo.get_item(i) for i in tool_input.get("ids", [])]
+        target_ids = [
+            c["id"] for c in candidates if c and c["user_id"] == user_id and c["status"] == "drafted"
+        ]
+        await asyncio.gather(*[ingest_graph.resume_ingest(graph, i, "skipped") for i in target_ids])
+        return {"skipped": target_ids}
+
+    if name == "run_executor":
+        results = await executor_graph.run_executor(
+            user_id,
+            platforms=tool_input.get("platforms"),
+            dry_run=tool_input.get("dry_run", True),
+        )
+        return {"results": results}
+
+    if name == "start_login":
+        token, login_url = await asyncio.to_thread(
+            executor_agent.start_login, user_id, tool_input["platform"]
+        )
+        return {"token": token, "login_url": login_url}
+
+    if name == "confirm_login":
+        try:
+            path = await asyncio.to_thread(executor_agent.confirm_login, tool_input["token"])
+        except ValueError as exc:
+            return {"error": str(exc)}
+        return {"storage_state_path": path}
+
+    if name == "update_profile":
+        return await profile_interview.advance(user_id, conversation_id, tool_input.get("answer"))
+
+    if name == "search_jobs":
+        return await asyncio.to_thread(
+            browser_explore.search_jobs, user_id, tool_input["platform"], tool_input["query"]
+        )
+
+    if name == "open_job_posting":
+        return await asyncio.to_thread(browser_explore.open_job_posting, user_id, tool_input["url"])
+
+    return {"error": f"알 수 없는 툴: {name}"}
