@@ -17,9 +17,26 @@ get_profile_text()가 갖고 있던 ">200자" 가드는 is_ledger_effectively_em
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from typing import Optional
+
 from src.db.engine import SessionLocal
-from src.db.models import Profile
+from src.db.models import CheckinState, Profile
 from src.profile_schema import CareerLedger, is_ledger_effectively_empty, render_ledger_as_text
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
+    """SQLite는 타임존 정보를 안 보존한다 - DateTime 컬럼에 tz-aware 값을 써도
+    읽어올 땐 naive datetime으로 돌아온다. 이 프로젝트는 항상 UTC로 쓰므로
+    (models.py의 _now()), 읽을 때 naive면 UTC로 간주해서 tzinfo를 붙여준다 -
+    안 붙이면 datetime.now(timezone.utc)와 뺄셈할 때 TypeError가 난다."""
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
 
 
 def get_ledger(user_id: str) -> CareerLedger:
@@ -50,4 +67,29 @@ def save_ledger(user_id: str, ledger: CareerLedger) -> None:
             session.add(Profile(user_id=user_id, data=payload))
         else:
             profile.data = payload
+        session.commit()
+
+
+def get_profile_updated_at(user_id: str) -> Optional[datetime]:
+    """원장이 마지막으로 실제로 바뀐 시각. 능동적 체크인(orchestrator.maybe_checkin)
+    이 "아직도 물어볼 만큼 오래됐는가"를 판단하는 데 쓴다."""
+    with SessionLocal() as session:
+        profile = session.query(Profile).filter(Profile.user_id == user_id).one_or_none()
+        return _as_utc(profile.updated_at) if profile else None
+
+
+def get_last_checkin_at(user_id: str) -> Optional[datetime]:
+    """마지막으로 능동적 체크인을 보낸 시각 (재알림 쿨다운용, CheckinState 참고)."""
+    with SessionLocal() as session:
+        state = session.get(CheckinState, user_id)
+        return _as_utc(state.last_checkin_at) if state else None
+
+
+def mark_checkin_sent(user_id: str) -> None:
+    with SessionLocal() as session:
+        state = session.get(CheckinState, user_id)
+        if state is None:
+            session.add(CheckinState(user_id=user_id, last_checkin_at=_now()))
+        else:
+            state.last_checkin_at = _now()
         session.commit()

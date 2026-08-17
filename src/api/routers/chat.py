@@ -100,6 +100,11 @@ async def chat_ws(websocket: WebSocket, session_id: str) -> None:
     graph = websocket.app.state.ingest_graph
 
     try:
+        async for event in orchestrator.maybe_checkin(
+            user_id=user_id, conversation_id=session_id, graph=graph
+        ):
+            await websocket.send_json(event)
+
         while True:
             user_text = await websocket.receive_text()
             async for event in orchestrator.run_turn(

@@ -79,6 +79,20 @@ class QueueItem(Base):
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
 
+class CheckinState(Base):
+    """"에이전트가 먼저 말을 거는" 능동적 체크인의 재알림(nagging) 쿨다운 기록.
+
+    Profile에 컬럼을 추가하지 않고 새 테이블로 분리했다 - bootstrap.create_all()
+    은 없는 테이블만 새로 만들고 있는 테이블에 컬럼을 추가(ALTER)하지 않으므로,
+    기존 Profile 테이블에 컬럼을 얹으면 이미 만들어진 data/app.db에는 조용히
+    반영이 안 되고 첫 접근 시 "no such column"으로 깨진다."""
+
+    __tablename__ = "checkin_states"
+
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    last_checkin_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+
+
 class PlatformSession(Base):
     """실제 Playwright storage_state는 파일로 유지 (data/sessions/{user_id}/{platform}.json).
     이 테이블은 "로그인 여부"를 파일시스템 접근 없이 조회하기 위한 북키핑용."""

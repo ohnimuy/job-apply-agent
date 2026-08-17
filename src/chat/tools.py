@@ -33,6 +33,7 @@ import asyncio
 from typing import Any, Optional
 
 from ..agents import executor as executor_agent
+from ..agents import negotiation_writer
 from ..async_utils import run_in_fresh_thread
 from ..db import profile_repo, queue_repo
 from ..graphs import executor_graph, ingest_graph
@@ -215,6 +216,24 @@ TOOLS: list[dict] = [
         },
     },
     {
+        "name": "generate_negotiation_brief",
+        "description": (
+            "현재 직장에서의 연봉협상/승진 논의에 쓸 근거 자료를 원장(career ledger)에서 "
+            "뽑아 생성합니다. 이직용 JD 매칭(add_jd)과는 다른 결과물입니다 - 사용자가 "
+            "'연봉협상 자료 만들어줘', '승진 어필할 만한 내용 정리해줘' 같은 요청을 했을 "
+            "때만 호출하세요."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "focus": {
+                    "type": "string",
+                    "description": "특별히 강조하고 싶은 기간/프로젝트 (생략 가능)",
+                },
+            },
+        },
+    },
+    {
         "name": "open_job_posting",
         "description": (
             "특정 공고 URL을 실제 브라우저로 열어 본문을 읽어옵니다 (JS 렌더링/로그인벽 때문에 "
@@ -338,6 +357,9 @@ async def dispatch(
         return await run_in_fresh_thread(
             browser_explore.search_jobs, user_id, tool_input["platform"], tool_input["query"]
         )
+
+    if name == "generate_negotiation_brief":
+        return await negotiation_writer.generate_negotiation_brief(user_id, tool_input.get("focus"))
 
     if name == "open_job_posting":
         return await run_in_fresh_thread(browser_explore.open_job_posting, user_id, tool_input["url"])

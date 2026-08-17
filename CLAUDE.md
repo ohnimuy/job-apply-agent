@@ -16,20 +16,40 @@ JD 분석/작성 에이전트 양쪽에 씁니다.
 
 기존 CLI(`cli.py`)는 DB/그래프 레이어를 직접 찌르는 얇은 로컬 dev/admin
 도구로 남아있습니다 - 주 인터페이스는 웹 채팅 UI입니다. 재설계 배경과
-Stage별 설계 결정은 `C:\Users\aeb\.claude\plans\imperative-toasting-hellman.md`
-에 전체 기록이 있습니다 (이 계획 파일은 2026-08-17 이력 원장 재설계 계획으로
-덮어써졌습니다 - CLI→서비스 재설계는 이미 끝났고 코드에 반영되어 있습니다).
+Stage별 설계 결정, 그리고 가장 최근 계획은
+`C:\Users\aeb\.claude\plans\imperative-toasting-hellman.md`에 있습니다 (이
+계획 파일은 세션마다 그때그때의 최신 계획으로 덮어써집니다 - 2026-08-16
+CLI→서비스 재설계, 2026-08-17 이력 원장 재설계, 2026-08-17 후반 커리어
+관리 에이전트 계획 순으로 이미 여러 번 교체됐습니다. 지금 파일 내용은 가장
+최근 것만 남아있고, 이전 계획들은 전부 실행 완료되어 아래 서술과 코드에
+반영되어 있습니다).
 
-**2026-08-17 방향 전환**: 실사용 중 "플랫폼 자동 제출(Playwright로 지원하기
-버튼까지 누르는 것)이 각 플랫폼이 공식 지원하는 기능이 아니고 셀렉터도
-미검증 추정치라 리스크는 큰데 차별화 가치는 크지 않다"는 판단이 나왔습니다.
-그래서 이후 개발 우선순위는 제출 자동화가 아니라 **이력 원장(career
+**2026-08-17 방향 전환 (1차)**: 실사용 중 "플랫폼 자동 제출(Playwright로
+지원하기 버튼까지 누르는 것)이 각 플랫폼이 공식 지원하는 기능이 아니고
+셀렉터도 미검증 추정치라 리스크는 큰데 차별화 가치는 크지 않다"는 판단이
+나왔습니다. 그래서 개발 우선순위는 제출 자동화가 아니라 **이력 원장(career
 ledger)을 구조화하고, JD gaps를 근거로 에이전트가 원장을 계속 채우도록
 유도하는 것**으로 옮겨갔습니다 (`src/profile_schema.py`의 `CareerLedger`,
 `src/chat/tools.py`의 `update_profile_freeform`/`profile_status`). 제출
 자동화 코드(`src/agents/executor.py`, `platform_agent.py`,
 `src/platforms/*`) 자체는 그대로 남아있고 계속 동작합니다 - 우선순위가
 옮겨간 것이지 폐기된 게 아닙니다.
+
+**2026-08-17 방향 전환 (2차, 같은 날 후반)**: 사용자가 이 서비스의 최종
+방향성을 "커리어 관리 에이전트"로 명확히 했습니다 - 구직 중이 아닐 때도
+원장이 계속 채워져야 하고, 나중에 이직 시 JD별 이력서뿐 아니라 **연봉협상
+근거 자료**도 뽑을 수 있어야 한다는 것. 본인이 지금까지 성과를 스스로
+기록/어필하는 데 소극적이었다고 직접 밝혀서, "에이전트가 먼저 캐물어야
+한다"는 요구로 이어졌습니다. 이번 세션에서 세 가지를 구현했습니다: (1)
+**능동적 체크인** - `src/chat/orchestrator.py`의 `maybe_checkin()`이 WS
+연결 직후, 원장이 오래(기본 7일) 안 바뀌었고 최근에 이미 물어본 적 없으면
+(쿨다운 기본 24시간) 사용자가 먼저 말 걸기 전에 에이전트가 최근 업무를
+물어봅니다 - 새 코드 경로 없이 기존 `run_turn()`을 합성 트리거 텍스트로
+그대로 재사용합니다. (2) **성과 유도 질문**은 별도 메커니즘이 아니라 (1)의
+트리거 텍스트에 `find_ledger_gaps()` 결과를 녹여 넣는 식으로 통합했습니다.
+(3) **연봉협상 자료 생성** - `src/agents/negotiation_writer.py`의
+`generate_negotiation_brief()`, 새 채팅 툴 `generate_negotiation_brief`.
+자세한 설계는 아래 각 모듈 항목 참고.
 
 ## 절대 건드리면 안 되는 설계 원칙 (수정 요청 시 반드시 재확인)
 
@@ -223,15 +243,24 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
 ### `src/db/` (SQLAlchemy, SQLite - 로컬 우선 단계)
 
 - `models.py` — `User`, `Profile`, `QueueItem`, `PlatformSession`,
-  `Conversation`, `Message`. 전부 `user_id`로 스코핑됨. `QueueItem.id`가
-  LangGraph의 `thread_id`도 겸합니다. `QueueItem`은
-  `reasoning`/`matched_strengths`/`gaps`도 저장합니다 (예전 `queue_store.json`
-  에는 없던 필드 - 웹 승인 UI가 근거를 보여줘야 해서 추가). `Profile.data`는
-  `JSON` 컬럼(예전엔 `markdown_text: Text`) - `src/profile_schema.py`의
-  `CareerLedger.model_dump(mode="json")` 결과를 통째로 저장합니다. 정규화된
-  여러 테이블이 아니라 단일 JSON 컬럼을 쓰는 이유는 `profile_repo.py` 상단
-  docstring 참고 (사용자 1명, 쓰기 빈도 낮음, 갭 탐지도 파이썬에서 전체
-  객체를 순회하면 되므로 FK/CRUD 복잡도가 실익이 없음).
+  `Conversation`, `Message`, `CheckinState`(2026-08-17 후반 신규). 전부
+  `user_id`로 스코핑됨. `QueueItem.id`가 LangGraph의 `thread_id`도 겸합니다.
+  `QueueItem`은 `reasoning`/`matched_strengths`/`gaps`도 저장합니다 (예전
+  `queue_store.json`에는 없던 필드 - 웹 승인 UI가 근거를 보여줘야 해서
+  추가). `Profile.data`는 `JSON` 컬럼(예전엔 `markdown_text: Text`) -
+  `src/profile_schema.py`의 `CareerLedger.model_dump(mode="json")` 결과를
+  통째로 저장합니다. 정규화된 여러 테이블이 아니라 단일 JSON 컬럼을 쓰는
+  이유는 `profile_repo.py` 상단 docstring 참고 (사용자 1명, 쓰기 빈도 낮음,
+  갭 탐지도 파이썬에서 전체 객체를 순회하면 되므로 FK/CRUD 복잡도가 실익이
+  없음). **`CheckinState`(user_id PK/FK, `last_checkin_at`)는 능동적
+  체크인의 재알림 쿨다운 기록용 - `Profile`에 컬럼을 추가하지 않고 새
+  테이블로 분리했습니다.** `bootstrap.create_all()`은
+  `Base.metadata.create_all(bind=engine)`이라 없는 테이블만 새로 만들고
+  있는 테이블에 컬럼을 추가(ALTER)하지 않습니다 - `Profile`에 컬럼을
+  얹었다면 사용자의 기존 `data/app.db`엔 조용히 반영이 안 되고 그 컬럼을
+  읽는 순간 `OperationalError: no such column`이 났을 겁니다. 새 테이블은
+  `create_all()`이 정상적으로 만들어줍니다 (기존 `data/app.db` 복사본으로
+  실측 검증함 - 기존 테이블/데이터 그대로, `checkin_states`만 새로 생김).
 - `engine.py` — sync 엔진(`SessionLocal`, LangGraph 노드/CLI용)과 async
   엔진(`AsyncSessionLocal`, FastAPI 라우트용)이 같은 `./data/app.db` 파일
   하나를 가리킵니다. `PRAGMA journal_mode=WAL` + `busy_timeout`으로 동시
@@ -248,6 +277,15 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   `markdown_text`(자유 텍스트) + `get_profile_text_raw()`였습니다 - 지금은
   `src/profile_schema.py`의 `CareerLedger`를 구조화 저장하고,
   `render_ledger_as_text()`(순수 포매터, LLM 호출 없음)로 텍스트를 만듭니다.
+  **2026-08-17 후반 추가**: `get_profile_updated_at()`/`get_last_checkin_at()`
+  /`mark_checkin_sent()`(능동적 체크인용, `orchestrator.maybe_checkin()`이
+  씀). `_as_utc()` 헬퍼가 중요합니다 - SQLite는 타임존 정보를 안 보존해서,
+  tz-aware(`datetime.now(timezone.utc)`)로 쓴 값도 읽으면 naive datetime으로
+  돌아옵니다. `datetime.now(timezone.utc)`와 그냥 뺄셈하면
+  `TypeError: can't subtract offset-naive and offset-aware datetimes`가
+  나는데, 실제로 스크래치 검증 스크립트에서 이 에러를 만나서
+  `get_profile_updated_at()`/`get_last_checkin_at()` 둘 다 반환 전에
+  `_as_utc()`로 naive면 UTC로 간주해 tzinfo를 붙이도록 고쳤습니다.
 - `chat_repo.py` — `Conversation`/`Message` CRUD. `Message.content`는
   Anthropic content-block 리스트를 그대로 저장합니다 (요약 텍스트 아님) -
   대화 재개 시 `tool_use`/`tool_result` 페어링이 정확해야 하기 때문.
@@ -366,6 +404,50 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   타이핑 인디케이터(점 3개 애니메이션)를 보여주고 입력창/보내기 버튼을
   비활성화하도록 함께 고쳤다 - "지금 뭔가 처리 중"이라는 신호가 하나도
   없어서 전체가 멈춘 것처럼 보인다는 지적을 반영한 것.
+
+  **능동적 체크인 (`maybe_checkin()`, 2026-08-17 후반, "커리어 관리
+  에이전트" 방향 전환의 첫 구현)**: `routers/chat.py`의 `chat_ws()`가
+  `websocket.accept()` 직후, 메인 루프 진입 전에 호출한다. 게이트 4개를
+  전부 통과해야 발동한다 - (1) 원장이 비어있지 않음
+  (`is_ledger_effectively_empty`), (2) `profile_repo.get_profile_updated_at()`
+  이 `CHECKIN_THRESHOLD_DAYS`(기본 7일)보다 오래됨, (3)
+  `profile_repo.get_last_checkin_at()`이 `CHECKIN_COOLDOWN_HOURS`(기본
+  24시간)보다 오래됨 - **이게 없으면 재알림 버그가 생긴다**: `updated_at`만
+  보고 게이팅하면 사용자가 체크인을 무시할 때마다(=`updated_at`이 계속
+  stale로 남음) 새로고침(=지금 구조상 항상 새 빈 대화)마다 계속 다시
+  물어보게 된다. (4) 이 대화(`conversation_id`)에 메시지가 아직 하나도
+  없음 - 지금은 새로고침마다 새 빈 세션이 생겨서 항상 참이지만, 나중에
+  세션 재사용이 생겨도 진행 중인 대화 중간에 체크인이 끼어들지 않게 하는
+  안전장치. 4개 다 통과하면 `profile_repo.mark_checkin_sent()`를 호출하고
+  `run_turn(user_text=<합성 트리거 텍스트>, ...)`을 **그대로** 호출한다 -
+  새 코드 경로를 안 만든 이유: 합성 텍스트도 다른 사용자 턴과 똑같이
+  `chat_repo.append_message(..., "user", ...)`로 저장되므로
+  `_compact_messages()`의 `_is_real_user_turn()` 불변식이 안 깨지고,
+  프론트엔드(`ChatWindow.tsx`)는 애초에 "사용자가 뭘 보냈는지"를 서버로부터
+  받지 않고 자기가 보낸 걸 로컬에만 렌더링하므로 - `text_delta`/`tool_call`/
+  `tool_result`/`done` 이벤트만 오가는 기존 프로토콜 그대로 **프론트 수정
+  없이** 렌더링된다(합성 사용자 말풍선은 프론트에 아예 안 보임). 합성
+  트리거 텍스트는 `[첨부 파일: ...]` 접두사와 같은 컨벤션으로
+  `"[시스템: 능동적 체크인..."`으로 시작하고, `find_ledger_gaps()` 결과 중
+  1~2개만 자연스럽게 녹여 넣는다(전부 나열 안 함) - SYSTEM_PROMPT에 이
+  접두사 해석법을 안내하는 문단이 있다. 실 서버로 라이브 검증함:
+  `profiles.updated_at`을 8일 전으로 세팅 → 로그인하니 assistant 말풍선
+  하나로만 자연스럽게 먼저 말을 걺 → 새로고침해도 쿨다운 때문에 재발동
+  안 함, 둘 다 확인.
+
+  DB 컬럼을 추가하지 않고 새 테이블 `CheckinState`(`src/db/models.py`)로
+  쿨다운을 관리하는 이유는 아래 "알려진 한계" 근처의 마이그레이션 안전성
+  설명 대신 `models.py`의 `CheckinState` docstring 참고 -
+  `bootstrap.create_all()`은 없는 테이블만 새로 만들고 있는 테이블에 컬럼을
+  추가(ALTER)하지 않으므로, `Profile`에 컬럼을 얹으면 이미 만들어진
+  `data/app.db`엔 조용히 반영이 안 되고 첫 접근 시 깨진다 - 실제로
+  스크래치 스크립트로 기존 `data/app.db` 복사본에 대고 `create_all()`을
+  돌려서 기존 테이블/데이터는 그대로고 `checkin_states`만 새로 생기는 것까지
+  확인했다.
+
+  **연봉협상 자료 생성 안내 문단**: SYSTEM_PROMPT에 사용자가 "연봉협상
+  자료 만들어줘" 같은 요청을 하면 `generate_negotiation_brief` 툴을
+  호출하라는 안내가 있다 (`src/agents/negotiation_writer.py` 항목 참고).
 - `tools.py` — 툴 스키마(`writer.ANALYSIS_TOOL`과 같은 패턴) + `dispatch()`.
   `approve_batch`/`skip_items`는 항상 `status=="drafted"`로 먼저 필터링한
   뒤 `ingest_graph.resume_ingest()`를 거칩니다 (REST 레이어와 같은 안전장치).
@@ -387,6 +469,10 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   레지스트리(`PreToolUse` 이벤트 목록 같은 것)는 아직 만들지 않았고, 이
   분기 상단 체크 패턴을 그대로 씁니다 - 위험한 툴이 더 늘어나면 레지스트리로
   승격을 고려하라고 모듈 docstring에 남겨뒀습니다.
+  `generate_negotiation_brief`(2026-08-17 후반 추가)는
+  `negotiation_writer.generate_negotiation_brief()`를 그대로 호출하는
+  얇은 래퍼입니다 - `add_jd`(이직용 JD 매칭)와는 다른 결과물이라는 걸
+  description에 명시해서 JD 연봉조건 관련 질문과 안 헷갈리게 했습니다.
 - `browser_explore.py` — `search_jobs()`/`open_job_posting()`. 원칙 2번의
   범위 조정으로 추가된 기능 - Playwright 기반(claude-in-chrome 아님, 백엔드
   헤드리스 프로세스가 독립적으로 호출 못 하는 도구라서). `search_jobs`의
@@ -481,6 +567,32 @@ Writer Agent. Claude API를 tool use(`submit_jd_analysis` 도구, `tool_choice`�
 `_load_profile_text`가 `user_id`를 요구하게 되면서 호출자가 없어졌고, `cli.py`
 와 채팅 오케스트레이터 둘 다 `ingest_graph.start_ingest()`라는 하나의 경로로
 통일됐습니다.
+
+### `src/agents/negotiation_writer.py` (2026-08-17 후반 신규)
+
+writer.py와 자매 모듈이지만 결과물이 다릅니다 - JD 하나가 아니라 지금 다니는
+회사에 낼 연봉협상/승진 근거 자료. `writer.py`는 sync `anthropic.Anthropic()`
+을 쓰는데(LangGraph 노드가 스레드풀에서 돌려줌), 이 모듈은 채팅
+`dispatch()`(비동기 경로)에서 바로 호출되므로
+`profile_interview.py`처럼 `AsyncAnthropic()`을 씁니다. `get_profile_text()`
+를 그대로 쓰면 원장이 비어있을 때 `FileNotFoundError`가 `run_turn()`의
+dispatch 루프까지 전파돼 턴 전체가 깨지므로(전역 try/except 없음),
+`get_ledger()` + `is_ledger_effectively_empty()`를 직접 호출해서 비어있으면
+정상적인 `{"error": ...}`를 반환합니다. `submit_negotiation_brief` 스키마의
+`impact_highlights`는 단순 문자열 배열이 아니라
+`{highlight, evidence_source, quantified}` 객체 배열입니다 - 어느
+회사/기간/프로젝트에서 나온 근거인지 원장 표현을 그대로 인용하게 해서
+사용자가 직접 사실 확인을 할 수 있게 했습니다. `quantified` 판정용
+휴리스틱을 새로 안 만들고, `generate_negotiation_brief()`가 반환 직전에
+`find_ledger_gaps(ledger)`를 호출해 `remaining_gaps`로 결과에 합칩니다 -
+"이 자료를 더 설득력 있게 만들려면 원장에서 뭘 더 보완해야 하는지"가
+자연스럽게 같이 나옵니다(성과 유도 질문 기능과 여기서 연결됨). 일부러
+엉성한 가짜 원장(정량화된 성과 하나 + 안 된 성과 하나)으로 실 API 호출
+검증함 - `quantified` 플래그가 실제와 정확히 맞고, 정량 지표가 없는
+성과에는 문서 자체에 "(정량 지표는 프로필에 미기재 - 추가 보완 필요)"라고
+정직하게 표시하는 것까지 확인했다(숫자를 지어내지 않음). 실 서버 라이브
+검증도 함 - 채팅에 "연봉협상 자료 좀 만들어줘" 입력 → 툴 호출 →
+`document_markdown`이 `Markdown.tsx`로 잘 렌더링되는 것까지 확인.
 
 ### `src/agents/executor.py`
 
@@ -739,6 +851,8 @@ JD를 하나 넣어서 승인 직전까지 끝까지 사용해보고 나온 피�
 - `SEED_USER_EMAIL` / `SEED_USER_PASSWORD` — 로컬 단일 유저 시딩
 - `SECRET_KEY` — 세션 쿠키 서명용 (로컬호스트 전용 단계라 최소 구성 - 클라우드 배포 전 반드시 교체)
 - `FRONTEND_ORIGIN` — CORS 허용 origin (기본 `http://localhost:5173`)
+- `CHECKIN_THRESHOLD_DAYS` — 능동적 체크인이 발동하는 원장 미갱신 기준 일수 (기본 `7`)
+- `CHECKIN_COOLDOWN_HOURS` — 체크인을 무시해도 재알림까지의 최소 간격 (기본 `24`)
 
 `frontend/.env`:
 - `VITE_API_BASE_URL` — 백엔드 주소 (기본 `http://localhost:8000`)

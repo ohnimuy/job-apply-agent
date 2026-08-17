@@ -12,14 +12,20 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator
 
 import anthropic
 
-from ..db import chat_repo
+from ..db import chat_repo, profile_repo
+from ..profile_schema import find_ledger_gaps, is_ledger_effectively_empty
 from . import tools as chat_tools
 
 MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-5")
+
+# 능동적 체크인(maybe_checkin) 설정 - 아래 함수 docstring 참고.
+CHECKIN_THRESHOLD_DAYS = int(os.environ.get("CHECKIN_THRESHOLD_DAYS", "7"))
+CHECKIN_COOLDOWN_HOURS = int(os.environ.get("CHECKIN_COOLDOWN_HOURS", "24"))
 
 SYSTEM_PROMPT = """\
 당신은 사용자의 구직 지원을 돕는 에이전트입니다. 다음 원칙을 반드시 지키세요:
@@ -66,6 +72,20 @@ update_profile_freeform 툴로 그 내용을 프로필에 반영하세요. 단, 
 텍스트 추출 자체가 실패한 경우) update_profile_freeform을 호출하지 말고,
 사용자에게 그 사실을 자연스럽게 설명하고 텍스트를 선택/복사할 수 있는
 형식으로 다시 시도해달라고 안내하세요.
+
+사용자 메시지가 "[시스템: 능동적 체크인"으로 시작하면, 이번 턴은 사용자가
+먼저 말을 건 게 아니라 원장이 오래 갱신되지 않아 에이전트가 먼저 말을 거는
+상황입니다. 이 사실을 사용자에게 그대로 노출하지 말고, 자연스럽게 인사하며
+최근에 어떤 업무를 했는지 물어보세요. 지시문에 포함된 부족한 점(gaps)이
+있으면 그중 1~2개만 자연스럽게 녹여서 물어보고, 목록을 나열하듯 다 묻지
+마세요. 사용자가 답하면 update_profile_freeform으로 반영하세요.
+
+사용자가 "연봉협상 자료 만들어줘", "승진 어필할 내용 정리해줘" 같은 요청을
+하면 generate_negotiation_brief를 호출하세요 (add_jd와는 다른 결과물 - 특정
+채용공고가 아니라 지금 다니는 회사에 제출할 근거 자료입니다). 결과의
+document_markdown을 그대로 잘 정리해서 보여주고, remaining_gaps가 있으면
+"이 부분을 더 구체적으로 알려주시면 자료가 더 설득력 있어질 것 같다"는
+식으로 자연스럽게 보완을 유도하세요.
 """
 
 
@@ -190,3 +210,61 @@ async def run_turn(
         messages.append({"role": "user", "content": tool_results})
 
     yield {"type": "done"}
+
+
+def _build_checkin_trigger_text(gaps: list[str]) -> str:
+    gaps_line = f"\n\n원장에서 지금 부족한 부분: {'; '.join(gaps[:3])}" if gaps else ""
+    return (
+        "[시스템: 능동적 체크인 - 사용자가 먼저 말을 건 게 아니라, 원장이 오래 "
+        "갱신되지 않아 에이전트가 먼저 말을 거는 상황입니다.]"
+        f"{gaps_line}"
+    )
+
+
+async def maybe_checkin(*, user_id: str, conversation_id: str, graph: Any) -> AsyncIterator[dict]:
+    """WebSocket 연결 직후, 사용자가 아무 말도 하기 전에 에이전트가 먼저 말을
+    걸어야 하는 상황인지 확인하고, 맞으면 run_turn()에 위임한다.
+
+    새 코드 경로를 만들지 않고 run_turn()을 그대로 재사용한다 - 합성 트리거
+    텍스트도 다른 사용자 턴과 똑같이 chat_repo.append_message(..., "user", ...)
+    로 저장되므로 _compact_messages()의 _is_real_user_turn() 불변식이 안
+    깨지고, 프론트엔드(ChatWindow.tsx)는 애초에 "사용자가 뭘 보냈는지"를
+    서버로부터 받지 않고 자기가 보낸 걸 로컬에만 렌더링하므로 - text_delta/
+    tool_call/tool_result/done 이벤트만 오가는 기존 프로토콜 그대로 프론트
+    수정 없이 렌더링된다.
+
+    게이트 순서 (하나라도 실패하면 즉시 반환, run_turn 호출 없음):
+      1. 원장이 비어있지 않음 (아직 부트스트랩 인터뷰도 안 한 사용자에게
+         체크인은 의미 없음 - is_ledger_effectively_empty 재사용).
+      2. Profile.updated_at이 CHECKIN_THRESHOLD_DAYS보다 오래됨 (아직도
+         물어볼 만큼 오래됐는가).
+      3. CheckinState.last_checkin_at이 CHECKIN_COOLDOWN_HOURS보다 오래됨
+         (재알림 쿨다운 - updated_at만 보면 사용자가 체크인을 무시할 때마다
+         새로고침=새 대화 때마다 계속 다시 물어보는 버그가 생긴다).
+      4. 이 conversation_id에 아직 메시지가 하나도 없음 (지금은 새로고침마다
+         새 빈 세션이 생겨서 항상 참이지만, 나중에 세션 재사용이 생겨도
+         진행 중인 대화 중간에 체크인이 끼어들지 않게 하는 안전장치)."""
+    ledger = profile_repo.get_ledger(user_id)
+    if is_ledger_effectively_empty(ledger):
+        return
+
+    updated_at = profile_repo.get_profile_updated_at(user_id)
+    if updated_at is None:
+        return
+    now = datetime.now(timezone.utc)
+    if now - updated_at < timedelta(days=CHECKIN_THRESHOLD_DAYS):
+        return
+
+    last_checkin_at = profile_repo.get_last_checkin_at(user_id)
+    if last_checkin_at is not None and now - last_checkin_at < timedelta(hours=CHECKIN_COOLDOWN_HOURS):
+        return
+
+    if chat_repo.load_history(conversation_id):
+        return
+
+    profile_repo.mark_checkin_sent(user_id)
+    trigger_text = _build_checkin_trigger_text(find_ledger_gaps(ledger))
+    async for event in run_turn(
+        user_id=user_id, conversation_id=conversation_id, user_text=trigger_text, graph=graph
+    ):
+        yield event
