@@ -32,6 +32,8 @@ from typing import Optional
 
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
+from ..agents import question_answerer
+from ..db import profile_repo
 from . import generic_filler
 from .base import PlatformAdapter, register
 
@@ -89,11 +91,35 @@ class WantedAdapter(PlatformAdapter):
                 "screenshot_path": shot,
             }
 
+        ledger = profile_repo.get_ledger(self.user_id)
+        resume_summary = queue_item.get("draft_resume_summary", "")
+        cover_letter = queue_item.get("draft_cover_letter", "")
         values = {
-            "cover_letter": queue_item.get("draft_cover_letter", ""),
-            "resume_summary": queue_item.get("draft_resume_summary", ""),
+            "cover_letter": cover_letter,
+            "resume_summary": resume_summary,
+            "applicant_name": ledger.contact.name,
+            "applicant_email": ledger.contact.email,
+            "applicant_phone": ledger.contact.phone,
+            "portfolio_url": ", ".join(ledger.contact.links),
+            "skills": ", ".join(ledger.skills.languages + ledger.skills.frameworks_tools),
         }
-        report = generic_filler.fill_form(page, values)
+
+        # 키워드 매칭에 안 걸리는 textarea는 회사별 자소서 커스텀 문항일 가능성이
+        # 높다 - profile_repo.get_profile_text()가 그 시점 원장 스냅샷을 주므로,
+        # writer.py와 같은 "지어내지 않는다" 원칙으로 질문별 답을 즉석에서
+        # 생성해서 채운다 (question_answerer.py 참고).
+        profile_text = profile_repo.get_profile_text(self.user_id)
+
+        def _answer_question(question: str) -> str:
+            return question_answerer.answer_application_question(
+                question=question,
+                profile_text=profile_text,
+                jd_text=queue_item.get("jd_text", ""),
+                resume_summary=resume_summary,
+                cover_letter=cover_letter,
+            )
+
+        report = generic_filler.fill_form(page, values, answer_question=_answer_question)
 
         if resume_file_path and Path(resume_file_path).exists():
             try:
@@ -102,23 +128,31 @@ class WantedAdapter(PlatformAdapter):
                 pass  # 업로드 필드가 없는 폼일 수도 있음
 
         if report.unmatched_labels:
-            # 자기소개서 문항이 회사마다 달라서 자동 매칭이 안 되는 케이스가 흔합니다.
-            # 이런 경우는 제출을 강행하지 않고 사람에게 넘깁니다.
+            # select/checkbox처럼 자동 답변 대상이 아닌 필드가 남아있으면 제출을
+            # 강행하지 않고 사람에게 넘깁니다 - 잘못 추측하면 되돌리기 번거로운
+            # 선택(약관 동의 등)일 수 있어서입니다.
             shot = self._save_screenshot(page, queue_item["id"], "unmatched_fields")
             return {
                 "success": False,
                 "message": (
-                    "자동으로 못 채운 필드가 있습니다 (아마 회사별 커스텀 질문): "
+                    "자동으로 못 채운 필드가 있습니다 (select/checkbox 등): "
                     f"{report.unmatched_labels}. 수동으로 마무리해주세요."
                 ),
                 "screenshot_path": shot,
             }
 
+        auto_answered_note = (
+            f" (자소서 문항 {len(report.auto_answered_labels)}개는 AI가 답변을 생성했습니다 - "
+            f"제출 전 꼭 검토하세요: {report.auto_answered_labels})"
+            if report.auto_answered_labels
+            else ""
+        )
+
         if dry_run:
             shot = self._save_screenshot(page, queue_item["id"], "dry_run_before_submit")
             return {
                 "success": True,
-                "message": "DRY RUN: 폼은 다 채웠지만 제출 버튼은 누르지 않았습니다.",
+                "message": f"DRY RUN: 폼은 다 채웠지만 제출 버튼은 누르지 않았습니다.{auto_answered_note}",
                 "screenshot_path": shot,
             }
 
@@ -131,7 +165,7 @@ class WantedAdapter(PlatformAdapter):
                 "screenshot_path": shot,
             }
 
-        return {"success": True, "message": "제출 완료.", "screenshot_path": shot}
+        return {"success": True, "message": f"제출 완료.{auto_answered_note}", "screenshot_path": shot}
 
     def _save_screenshot(self, page: Page, item_id: str, tag: str) -> str:
         path = self.screenshot_dir / f"{item_id}_{tag}.png"
