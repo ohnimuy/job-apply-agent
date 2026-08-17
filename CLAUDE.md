@@ -333,15 +333,39 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   같은 날, `github.com/shareAI-lab/learn-claude-code`(에이전트 하네스
   교육 자료)의 s01/s03/s04/s08 챕터를 참고해 두 가지를 더 추가했습니다:
   (1) `_is_real_user_turn()`/`_compact_messages()` - `run_turn()`의 루프
-  안에서 매 `client.messages.create()` 호출 직전에 대화 이력이
-  `_COMPACT_CHAR_THRESHOLD`(6만자)를 넘으면 오래된 메시지를 트리밍합니다.
-  **반드시 "진짜 사용자 턴"(도구 결과가 아닌, 사람이 직접 입력한 새
-  메시지) 시작점에서만 잘라야** Anthropic API의 tool_use/tool_result 페어링
-  요구사항이 안 깨집니다 - 아무 지점에서나 자르면 400 에러가 납니다. DB에
-  저장하는 전체 이력(`chat_repo`)은 그대로 두고, Claude에 보내는 지역
-  `messages` 변수만 압축합니다. (2) `run_turn()`이 `chat_tools.dispatch()`
-  에 `user_text`(이번 턴 사용자 원문)를 넘기기 시작했습니다 - 아래 `tools.py`
-  항목의 dry_run 게이트가 이 값을 씁니다.
+  안에서 매 Claude API 호출 직전에 대화 이력이 `_COMPACT_CHAR_THRESHOLD`
+  (6만자)를 넘으면 오래된 메시지를 트리밍합니다. **반드시 "진짜 사용자
+  턴"(도구 결과가 아닌, 사람이 직접 입력한 새 메시지) 시작점에서만 잘라야**
+  Anthropic API의 tool_use/tool_result 페어링 요구사항이 안 깨집니다 -
+  아무 지점에서나 자르면 400 에러가 납니다. DB에 저장하는 전체 이력
+  (`chat_repo`)은 그대로 두고, Claude에 보내는 지역 `messages` 변수만
+  압축합니다. (2) `run_turn()`이 `chat_tools.dispatch()`에 `user_text`
+  (이번 턴 사용자 원문)를 넘기기 시작했습니다 - 아래 `tools.py` 항목의
+  dry_run 게이트가 이 값을 씁니다.
+
+  **2026-08-17, 파일 첨부 기능 직후 추가**: `run_turn()`이
+  `client.messages.create()`(비스트리밍) 대신 `client.messages.stream()`을
+  씁니다. 실사용 중 "파일 첨부했는데 멈춘 것 같다"와 "이렇게 느릴 리가
+  없는데 왜 느린지 모르겠다"는 연속된 두 피드백을 받고 원인을 추적한
+  결과였다 - 둘 다 근본 원인이 같았다: 비스트리밍 호출은 모델이 응답
+  전체(설명 텍스트 + 툴 호출 JSON)를 다 만들 때까지 프론트엔드가 아무
+  이벤트도 못 받는데, 채팅창에는 이 "무응답 구간"을 사용자에게 보여줄
+  방법이 전혀 없었다. 총 소요시간 자체는 스트리밍으로 바꿔도 크게 안
+  줄지만(모델이 텍스트를 다 생성해야 하는 건 똑같으므로), 첫 토큰이
+  오기까지의 체감 시간은 훨씬 짧아진다. `run_turn()`은 이제
+  `{"type": "text_delta", "text": ...}` 이벤트를 토큰 단위로 yield하고
+  (`stream.text_stream`), 툴 호출은 기존처럼 `stream.get_final_message()`로
+  받은 완성된 메시지에서 처리한다 - `text_stream`은 text 타입 콘텐츠
+  블록의 델타만 주고 tool_use 파라미터(input_json_delta)는 안 주므로,
+  "언제 툴 호출 JSON이 완성됐는지"를 직접 파싱할 필요가 없다. 예전
+  `{"type": "text", ...}` 이벤트(완성된 텍스트 블록 통째로)는 없앴다 -
+  프론트가 델타를 받아서 직접 이어붙인다 (`ChatWindow.tsx`의
+  `streamingIdRef` 참고). 같은 진단에서 프론트엔드에도 "보내고 나서 첫
+  이벤트가 오기 전까지 아무 표시가 없는" 공백을 발견해서, 메시지 전송
+  직후 첫 이벤트(`text_delta`/`tool_call`/`done` 아무거나)가 올 때까지
+  타이핑 인디케이터(점 3개 애니메이션)를 보여주고 입력창/보내기 버튼을
+  비활성화하도록 함께 고쳤다 - "지금 뭔가 처리 중"이라는 신호가 하나도
+  없어서 전체가 멈춘 것처럼 보인다는 지적을 반영한 것.
 - `tools.py` — 툴 스키마(`writer.ANALYSIS_TOOL`과 같은 패턴) + `dispatch()`.
   `approve_batch`/`skip_items`는 항상 `status=="drafted"`로 먼저 필터링한
   뒤 `ingest_graph.resume_ingest()`를 거칩니다 (REST 레이어와 같은 안전장치).
@@ -486,8 +510,46 @@ WAL + busy_timeout이 동시 쓰기 보호).
 
 ### `src/platforms/generic_filler.py`, `wanted.py`, 나머지 스텁들
 
-로직은 이전과 동일합니다 (라벨 매칭, 미검증 셀렉터, 스텁 플랫폼들). `wanted.py`
-의 스크린샷 저장이 `self.screenshot_dir`(user 네임스페이스)를 씁니다.
+기본 골격(라벨 매칭, 미검증 셀렉터, `jobkorea.py`/`saramin.py`/`linkedin.py`는
+아직 스텁)은 이전과 동일합니다. `wanted.py`의 스크린샷 저장이
+`self.screenshot_dir`(user 네임스페이스)를 씁니다.
+
+**2026-08-17, "제출까진 자동화 안 해도 지원용 이력서 작성까진 자동화돼야
+한다"는 피드백으로 폼 채움 자체를 확장함** (구직자 입장 테스트 중 "결국
+플랫폼마다 이력서를 직접 써야 하는데 그 과정이 없다"는 지적을 받고 진행 -
+`fill_and_submit()`이 여전히 `dry_run` 기본값 뒤에서 제출 버튼은 안 누른다는
+경계는 그대로 유지, "폼을 얼마나 완전하게 채우는가"만 확장했다):
+- `generic_filler.FIELD_KEYWORDS`가 이름/이메일/전화 3개 + 자기소개/경력요약
+  2개(총 5개)뿐이었는데, 포트폴리오/깃허브/링크드인·기술스택 키워드를
+  추가했다. `wanted.py`가 이제 `profile_repo.get_ledger(self.user_id)`로
+  원장을 읽어 `applicant_name`/`applicant_email`/`applicant_phone`/
+  `portfolio_url`/`skills`까지 `values`에 채워 넘긴다 - 예전엔
+  `FIELD_KEYWORDS`에 이름/이메일/전화 키가 정의만 되어 있고 호출부가 값을
+  준 적이 없어서 사실상 죽은 코드였다.
+- **회사별 자소서 커스텀 문항("지원 동기를 서술하시오" 등)은 고정 키워드
+  테이블로 매칭이 안 되는 게 당연해서, 새 모듈
+  `src/agents/question_answerer.py`(`answer_application_question()`)를
+  추가했다** - writer.py와 같은 "마스터 프로필/이미 작성된 초안에 없는
+  사실은 지어내지 않는다" 원칙으로, 매칭 안 된 문항 하나하나에 대해 즉석
+  Claude 호출로 답을 짧게 생성한다. `generic_filler.fill_form()`이
+  `answer_question` 콜백(옵션)을 받아서, 키워드 매칭에 실패한 필드가
+  **textarea일 때만** 이 콜백에 라벨을 넘겨 채운다 - select/checkbox 같은
+  선택형 입력은 잘못 추측하면 되돌리기 번거로운 상태(약관 동의 등)를 만들 수
+  있어서 의도적으로 자동 답변 대상에서 제외하고 여전히 UNMATCHED로 사람에게
+  넘긴다. 콜백이 없으면 기존과 동일하게 동작해서(`jobkorea.py` 등 나중에
+  구현될 스텁이 아직 이 콜백을 안 써도 무방), `wanted.py`만 실제로 이
+  콜백(`profile_repo.get_profile_text()` 스냅샷 + JD + 이미 만든 초안을
+  근거로 사용)을 넘긴다. 자동 답변된 필드는 `FillReport.auto_answered_labels`
+  로 추적되고, `fill_and_submit()`의 반환 메시지에 "자소서 문항 N개는 AI가
+  답변을 생성했습니다 - 제출 전 꼭 검토하세요"로 노출된다 - 사람이 리뷰할 때
+  어떤 텍스트가 이미 대화에서 본 초안 그대로인지, 어떤 게 이번에 즉석으로
+  새로 생성된 내용이라 더 꼼꼼히 봐야 하는지 구분할 수 있게.
+- 로컬 HTML 픽스처(이름/이메일/자기소개 input + 커스텀 문항 textarea +
+  체크박스) + 실제 Claude API 호출로 키워드 매칭/AI 자동 답변/미매칭 처리
+  세 경로 전부 검증함 - 특히 AI가 근거 없는 "지원 동기"(회사 정보가
+  테스트 JD에 없었음)에 대해 지어내지 않고 "정보를 찾을 수 없어 정직하게
+  답변하기 어렵다"고 답한 것까지 확인했다 (원칙이 실제로 지켜지는지까지
+  실측).
 
 ### `src/jd_ingest.py`
 
@@ -574,17 +636,90 @@ pypdf 결과가 비어있고 확장자가 `.pdf`일 때만 이 함수를 호출�
   트리에서 요소 자체가 빠져서 스크린 리더뿐 아니라 chrome-devtools-mcp
   같은 접근성 트리 기반 자동화 도구도 그 입력을 못 찾는다 (실제로 이
   방식으로 바꾼 뒤에야 업로드 자동화 테스트가 됐음).
-- `src/components/{ApprovalPrompt,QueuePanel,LoginPanel}.tsx` — 승인/스킵
-  버튼(REST 직접 호출), 대기열 카드, 플랫폼 로그인 상태/버튼.
+  **스트리밍 렌더링(2026-08-17, 오케스트레이터 스트리밍 전환과 함께 추가)**:
+  `text_delta` 이벤트가 오면 `streamingIdRef`(지금 스트리밍 중인 말풍선의
+  id)가 `null`이면 새 assistant 말풍선을 만들고, 아니면 그 말풍선 텍스트에
+  이어붙인다. `tool_call`/`tool_result`/`done`을 받으면 `streamingIdRef`를
+  `null`로 리셋해서 다음 텍스트가 이전 말풍선에 안 이어붙게 한다. 메시지를
+  보낸 직후부터 첫 이벤트가 오기 전까지는 `waiting` 상태로 타이핑
+  인디케이터(점 3개, `.typing-indicator`)를 보여주고 입력창/보내기 버튼을
+  비활성화한다 - "처리 중인지 알 방법이 없어서 멈춘 것처럼 보인다"는
+  피드백에 대한 대응.
+- `src/components/LoginPanel.tsx` — 플랫폼 로그인 상태/버튼(REST 직접 호출).
+- `src/components/QueuePanel.tsx` — 대기열 카드(REST 직접 호출).
+  **2026-08-17, 앱 셸 레이아웃 수정 직후 추가**: `submitted`/`skipped`
+  상태(`HISTORY_STATUSES`)는 이미 결론이 난 항목이라 더 이상 액션이 필요
+  없는데, 계속 쌓이기만 해서 실제로 신경 써야 할 `drafted`/`approved`/
+  `failed`가 그 사이에 파묻히는 문제가 있었다 - 대기열을 20개까지 채워
+  재현했을 때 체감한 문제(위 앱 셸 항목 참고)가 레이아웃 버그 하나가
+  아니라 "JD가 늘어날수록 사이드바 가독성 자체가 떨어지는 구조" 문제라는
+  지적을 받고 카드 밀도 자체를 손봤다. `active`(결론 안 난 항목)는 기존과
+  똑같이 전체 카드(부족한 점 포함)로 보여주고, `history`는 기본적으로
+  접혀 있는 `지난 기록 N개 보기` 토글 뒤에 숨긴다 - 펼치면 상태뱃지 +
+  회사·직무 한 줄 + 점수만 보이는 압축된 행(`.queue-history-row`)으로
+  렌더링하고, 그 목록 자체도 `max-height: 240px` + 내부 스크롤이라 지난
+  기록이 아무리 쌓여도 사이드바를 지배하지 않는다.
+- `src/components/ApprovalPrompt.tsx` — 승인/스킵 버튼(REST 직접 호출).
+  **2026-08-17, 아래 "구직자 입장에서 직접 써보고 피드백" 항목에서 추가**:
+  마운트 시 `GET /queue/{item_id}`(`api.getQueueItem`)로 항목 전체를 불러와
+  `draft_resume_summary`/`draft_cover_letter`를 `Markdown`으로 렌더링해서
+  승인 버튼 위에 스크롤 가능한 미리보기(`.approval-draft`, 최대 높이
+  320px)로 보여준다. 그 전엔 적합도 점수/부족한 점만 보고 "승인"을 눌러야
+  했는데, 실제 지원자 입장에서 브라우저로 직접 써보니 자기 이름으로 나갈
+  자기소개서 전문을 한 번도 안 읽고 승인하는 셈이라는 게 제일 크게
+  걸렸다 - 두 필드 다 백엔드엔 이미 있었고(writer.py가 항상 채움)
+  프론트에만 안 나오고 있었어서, 새 엔드포인트 없이 프론트만 고쳐서
+  해결됐다.
 - `src/components/ProfilePanel.tsx` (2026-08-17 신규, 같은 날 파일 업로드
   UI는 `ChatWindow.tsx`로 이전됨) — 사이드바 진입점 버튼 + 읽기 전용
   모달. `GET /profile`의 `rendered_text`/`gaps`를 그대로 보여줍니다.
   편집 폼 없음(원장 수정은 채팅으로만) - 이번 재설계 전까지 프론트엔드에
   프로필 화면이 전혀 없었습니다.
+- `src/components/Markdown.tsx` (2026-08-17 신규) — `react-markdown` +
+  `remark-gfm`을 감싼 공용 컴포넌트, `.markdown` CSS 클래스로 통일된
+  타이포그래피(App.css)를 적용한다. `ChatWindow.tsx`의 assistant 말풍선
+  (`m.role === "assistant"`일 때만 - user/tool 말풍선은 그대로 평문),
+  `ProfilePanel.tsx`의 `rendered_text`, `ApprovalPrompt.tsx`의 초안
+  미리보기 세 곳이 공유한다. 구직자 입장에서 직접 써보니 Claude 응답도
+  프로필 원장도 `##`/`**`/`-` 마크다운 문법이 날것 텍스트로 그대로 보여서
+  (렌더링이 아예 없었음) 추가함 - 이 전엔 `.chat-bubble`/`.profile-rendered-text`
+  둘 다 `white-space: pre-wrap`을 건 `<pre>`/평문 렌더링뿐이었다.
 - `client.ts`의 `requestMultipart()`(Content-Type 헤더를 아예 안 줘서
   브라우저가 boundary를 자동으로 채우게 함) - 기존 `request()`는 JSON
   전용이라 그대로 못 씀. 지금은 `extractAttachmentText()` 하나가 씀.
 - 상태관리는 `useState`+fetch뿐입니다 (Redux/라우터 없음, 한 페이지라 충분).
+- **앱 셸 높이 체인(`index.css`/`App.css`, 2026-08-17 수정)**: `body`/`#root`/
+  `.app-layout`이 전부 `height: 100svh`(천장 있음)로 고정되어 있고,
+  `.app-main`/`.app-sidebar`는 `min-height: 0`을 명시해서(flex item의
+  `min-height: auto` 기본값이 내용 크기만큼 안 줄어드는 걸 막는 표준 트릭)
+  각자 안에서만(`.chat-messages`, `.app-sidebar`) 스크롤한다 - `body`엔
+  `overflow: hidden`까지 걸어서 페이지 자체는 절대 안 늘어나게 한다. **예전엔
+  `min-height`(바닥값만 지정, 천장 없음) 체인이라 사이드바 대기열 카드가
+  늘어나면 `#root`/`.app-layout` 전체가 그만큼 늘어났는데, `.chat-window`는
+  `height: 100svh`(뷰포트 고정값)를 그대로 썼다** - 그래서 대기열이 길어질수록
+  `.app-main`은 수천 px로 늘어나는데 `.chat-window`는 여전히 뷰포트 높이에
+  묶여 있어서 레이아웃이 어긋났다 (실사용 중 "사이드바 내용이 길어지면 왼쪽
+  채팅 레이아웃이 깨진다"는 피드백을 받고, 대기열에 카드를 20개 더 채워
+  재현 - `.app-layout` height가 뷰포트 674px에서 4750px까지 늘어나는 것을
+  측정으로 확인함). `.chat-window`도 `height: 100%`로 바꿔서 항상 실제
+  부모(`.app-main`) 높이를 그대로 채우게 했다. 800px 이하 모바일 폭에서는
+  반대로 이 고정 셸을 풀고(`body`/`#root`/`.app-layout`을 `height: auto` +
+  `overflow: visible`로) 칼럼을 세로로 쌓아 페이지 자체가 스크롤되게 한다
+  (좁은 화면에서 두 칼럼 각자 내부 스크롤은 부자연스러움) - 이 미디어 쿼리
+  블록은 반드시 `.chat-window`의 기본 규칙보다 CSS 파일에서 뒤에 와야 한다
+  (캐스케이드 순서상 앞에 있으면 뒤에 오는 `height: 100%`에 덮여쓰임).
+
+**2026-08-17, "구직자 입장에서 직접 써보고 피드백" 세션**: 브라우저로 실제
+JD를 하나 넣어서 승인 직전까지 끝까지 사용해보고 나온 피드백 중 두 가지
+(초안 미리보기, 마크다운 렌더링)를 바로 반영했다. 나머지는 아직 미반영
+상태로 남아있다 - 필요하면 참고: (1) 새로고침하면 매번 새 채팅 세션이
+생성되고 이전 대화로 돌아갈 방법이 없음(`GET /chat/sessions`는 있지만
+프론트에서 세션 목록/재개 UI가 없음), (2) 도구 호출(`tool_call`) 이벤트가
+오는 순간 `ChatWindow.tsx`의 `waiting`이 꺼져서 입력창/버튼이 다시
+활성화되는데, `add_jd`처럼 실제로 20~30초 넘게 걸리는 도구 호출 중엔 그
+동안 "처리 중"이라는 살아있는 신호(애니메이션 등)가 없음 - `waiting`을
+`done`까지 유지하도록 고쳐야 함, (3) 대기열 사이드바 카드와 채팅 인라인
+승인 프롬프트가 적합도/부족한 점을 중복 표시.
 
 ### `data/` (커밋하지 않음, `.gitignore`에 포함)
 
@@ -636,7 +771,13 @@ pypdf 결과가 비어있고 확장자가 `.pdf`일 때만 이 함수를 호출�
 - 원티드 셀렉터, `search_jobs`의 검색 URL/셀렉터 모두 미검증 추정치입니다.
 - 자동화된 테스트 스위트가 없습니다 (Stage별 monkeypatch 검증 스크립트만 있음,
   "개발 환경 / 커맨드" 참고).
-- 회사별 자기소개서 커스텀 문항은 자동으로 못 채웁니다 (의도된 제약).
+- 회사별 자기소개서 커스텀 문항(`wanted.py`)은 2026-08-17부터
+  `src/agents/question_answerer.py`가 textarea에 한해 즉석으로 답을
+  생성해서 채웁니다 (위 `generic_filler.py`/`wanted.py` 항목 참고) - 다만
+  select/checkbox 같은 선택형 필드는 여전히 자동 채움 대상이 아니고
+  UNMATCHED로 사람에게 넘어갑니다 (의도된 제약 - 잘못 추측하면 되돌리기
+  번거로운 상태를 만들 수 있어서). `jobkorea.py`/`saramin.py`/`linkedin.py`
+  는 아직 스텁이라 이 개선이 적용된 건 `wanted.py`뿐입니다.
 - 인증이 최소 구성입니다 (시딩 유저 1명 + 서명 쿠키, OAuth/CSRF/레이트리밋
   없음) - 로컬호스트 전용 단계이므로 지금은 괜찮지만 클라우드에 노출하기
   전에 반드시 강화해야 합니다.
