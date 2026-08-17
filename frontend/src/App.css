@@ -46,16 +46,27 @@
 
 /* --- 전체 레이아웃: 채팅 + 사이드 패널 --- */
 
+/* 앱 셸을 뷰포트 높이에 고정하고(overflow: hidden), 채팅/사이드바 두 칼럼이
+   각자 내부에서만 스크롤하게 한다 - 예전엔 이 체인이 min-height(바닥값만
+   지정, 천장이 없음)로 되어 있어서, 사이드바 내용(대기열 카드)이 늘어나면
+   #root/app-layout 전체가 그만큼 늘어나 버렸다. 그 상태에서 .chat-window는
+   height: 100svh(뷰포트 고정값)를 그대로 썼기 때문에, 부모(.app-main)는
+   수천 px로 늘어났는데 정작 채팅창은 여전히 뷰포트 높이에 묶여 있어 레이아웃
+   이 어긋났다 - 실제로 대기열에 카드를 15개 더 채워서 재현/측정함
+   (app-layout height가 뷰포트 674px에서 4750px까지 늘어나는 것 확인).
+   height(천장 있음)로 바꾸고 .chat-window도 부모에 꽉 채우는 100%로 바꾸면
+   자연히 해결된다. */
 .app-layout {
   display: flex;
   flex: 1;
-  min-height: 100svh;
+  height: 100%;
   overflow: hidden;
 }
 
 .app-main {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   border-right: 1px solid var(--border);
@@ -64,6 +75,7 @@
 .app-sidebar {
   width: 340px;
   flex-shrink: 0;
+  min-height: 0;
   overflow-y: auto;
   padding: 16px;
   display: flex;
@@ -71,21 +83,42 @@
   gap: 24px;
 }
 
-@media (max-width: 800px) {
-  .app-layout {
-    flex-direction: column;
-  }
-  .app-sidebar {
-    width: 100%;
-  }
-}
-
 /* --- 채팅 --- */
 
 .chat-window {
   display: flex;
   flex-direction: column;
-  height: 100svh;
+  height: 100%;
+}
+
+@media (max-width: 800px) {
+  /* 좁은 화면에서는 칼럼을 세로로 쌓는 문서 스크롤 방식으로 되돌린다 -
+     두 칼럼을 나란히 놓고 각자 내부 스크롤을 시키는 건 데스크톱 사이드바
+     레이아웃 전제라, 세로로 쌓일 땐 body 자체가 스크롤되는 게 자연스럽다.
+     반드시 .chat-window의 기본 규칙(위)보다 뒤에 와야 한다 - 미디어 쿼리
+     안이라도 캐스케이드 순서는 그대로라, 앞에 있으면 이 height: 70svh가
+     뒤에 오는 기본 height: 100%에 덮여써진다. */
+  body {
+    height: auto;
+    overflow: visible;
+  }
+  #root {
+    height: auto;
+    min-height: 100svh;
+  }
+  .app-layout {
+    flex-direction: column;
+    height: auto;
+    min-height: 100svh;
+    overflow: visible;
+  }
+  .app-sidebar {
+    width: 100%;
+    overflow: visible;
+  }
+  .chat-window {
+    height: 70svh;
+  }
 }
 
 .chat-status {
@@ -188,16 +221,186 @@
   cursor: pointer;
 }
 
-.approval-prompt {
-  align-self: flex-start;
+.typing-indicator {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 10px 14px;
+  gap: 4px;
+  padding: 12px 14px;
+}
+
+.attaching-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.typing-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  animation: typing-bounce 1.2s infinite ease-in-out;
+}
+
+.typing-indicator .typing-dot:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.typing-indicator .typing-dot:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes typing-bounce {
+  0%,
+  80%,
+  100% {
+    opacity: 0.3;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+.approval-prompt {
+  align-self: flex-start;
+  max-width: 85%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
   border: 1px solid var(--accent);
   background: var(--accent-bg);
   border-radius: 12px;
   font-size: 14px;
+}
+
+.approval-draft {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 320px;
+  overflow-y: auto;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.approval-draft-section h4 {
+  margin: 0 0 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.approval-draft-section + .approval-draft-section {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+
+.approval-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* --- 마크다운 렌더링 (채팅 응답, 프로필 원장, 초안 미리보기 공용) --- */
+
+.markdown {
+  white-space: normal;
+  font-size: inherit;
+}
+
+.markdown > *:first-child {
+  margin-top: 0;
+}
+
+.markdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.markdown p {
+  margin: 0 0 8px;
+}
+
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4,
+.markdown h5,
+.markdown h6 {
+  font-size: 1em;
+  font-weight: 700;
+  color: var(--text-h);
+  margin: 12px 0 6px;
+}
+
+.markdown ul,
+.markdown ol {
+  margin: 0 0 8px;
+  padding-left: 20px;
+}
+
+.markdown li {
+  margin: 2px 0;
+}
+
+.markdown li > p {
+  margin: 0;
+}
+
+.markdown strong {
+  color: var(--text-h);
+}
+
+.markdown a {
+  color: var(--accent);
+}
+
+.markdown code {
+  background: var(--accent-bg);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 0.9em;
+}
+
+.markdown pre {
+  background: var(--accent-bg);
+  padding: 10px;
+  border-radius: 8px;
+  overflow-x: auto;
+}
+
+.markdown pre code {
+  background: none;
+  padding: 0;
+}
+
+.markdown blockquote {
+  margin: 0 0 8px;
+  padding-left: 10px;
+  border-left: 2px solid var(--border);
+  color: var(--text-muted);
+}
+
+.markdown table {
+  border-collapse: collapse;
+  margin: 0 0 8px;
+}
+
+.markdown th,
+.markdown td {
+  border: 1px solid var(--border);
+  padding: 4px 8px;
+  font-size: 0.95em;
+}
+
+.markdown hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 10px 0;
 }
 
 /* --- 사이드 패널 (대기열, 로그인) --- */
@@ -267,6 +470,48 @@
   font-size: 12px;
   color: var(--danger);
   margin-top: 4px;
+}
+
+.queue-history {
+  margin-top: 12px;
+}
+
+.queue-history-toggle {
+  width: 100%;
+  font-size: 12px;
+  padding: 6px 10px;
+}
+
+.queue-history-list {
+  margin-top: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.queue-history-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 2px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.queue-history-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.queue-history-score {
+  color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .login-row {
@@ -345,9 +590,7 @@
 }
 
 .profile-rendered-text {
-  white-space: pre-wrap;
   word-break: break-word;
-  font-family: inherit;
   font-size: 13px;
   line-height: 1.6;
 }

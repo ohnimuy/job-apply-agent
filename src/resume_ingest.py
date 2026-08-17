@@ -47,9 +47,14 @@ def extract_text_from_pdf_bytes(data: bytes) -> str:
 
 
 async def extract_pdf_text_via_claude(data: bytes) -> str:
-    """pypdf가 텍스트 레이어를 못 찾을 때(스캔 이미지 PDF 등) 쓰는 대체 경로."""
+    """pypdf가 텍스트 레이어를 못 찾을 때(스캔 이미지 PDF 등) 쓰는 대체 경로.
+
+    타임아웃을 명시적으로 준다 - 안 주면 SDK 기본값(수 분 단위)까지 그냥
+    기다리게 되는데, 채팅 첨부는 사용자가 화면 앞에서 응답을 기다리는
+    상황이라 그렇게 오래 걸리면 안 된다. 타임아웃이 나면 호출부
+    (routers/chat.py)가 예외를 잡아서 "추출 실패" 안내 문구로 넘어간다."""
     b64 = base64.standard_b64encode(data).decode("utf-8")
-    client = anthropic.AsyncAnthropic()
+    client = anthropic.AsyncAnthropic(timeout=30.0)
     response = await client.messages.create(
         model=MODEL,
         max_tokens=8192,

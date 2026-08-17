@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { api, WS_BASE_URL, type ChatEvent } from "../api/client";
 import { ApprovalPrompt } from "./ApprovalPrompt";
+import { Markdown } from "./Markdown";
 
 interface ChatMessage {
   id: number;
@@ -23,12 +24,17 @@ export function ChatWindow({ sessionId, onQueueChanged }: Props) {
   const [input, setInput] = useState("");
   const [pendingApprovalItemId, setPendingApprovalItemId] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
+  const [waiting, setWaiting] = useState(false);
   const [attachment, setAttachment] = useState<PendingAttachment | null>(null);
   const [attaching, setAttaching] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const nextId = useRef(0);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  // 지금 스트리밍 중인 assistant 말풍선의 id. null이면 다음 text_delta가
+  // 새 말풍선을 시작한다 - tool_call/tool_result/done을 받으면 리셋해서
+  // 그 다음 텍스트가 이전 말풍선에 이어붙지 않게 한다.
+  const streamingIdRef = useRef<number | null>(null);
 
   function addMessage(role: ChatMessage["role"], text: string) {
     setMessages((prev) => [...prev, { id: nextId.current++, role, text }]);
@@ -41,11 +47,22 @@ export function ChatWindow({ sessionId, onQueueChanged }: Props) {
     ws.onclose = () => setConnected(false);
     ws.onmessage = (event) => {
       const data: ChatEvent = JSON.parse(event.data);
-      if (data.type === "text") {
-        addMessage("assistant", data.text);
+      if (data.type === "text_delta") {
+        setWaiting(false);
+        if (streamingIdRef.current === null) {
+          const id = nextId.current++;
+          streamingIdRef.current = id;
+          setMessages((prev) => [...prev, { id, role: "assistant", text: data.text }]);
+        } else {
+          const id = streamingIdRef.current;
+          setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, text: m.text + data.text } : m)));
+        }
       } else if (data.type === "tool_call") {
+        setWaiting(false);
+        streamingIdRef.current = null;
         addMessage("tool", `🔧 ${data.name} 처리 중...`);
       } else if (data.type === "tool_result") {
+        streamingIdRef.current = null;
         if (data.name === "add_jd" && data.result?.status === "drafted") {
           setPendingApprovalItemId(data.result.id as string);
           onQueueChanged();
@@ -53,6 +70,9 @@ export function ChatWindow({ sessionId, onQueueChanged }: Props) {
         if (data.name === "approve_batch" || data.name === "run_executor" || data.name === "skip_items") {
           onQueueChanged();
         }
+      } else if (data.type === "done") {
+        setWaiting(false);
+        streamingIdRef.current = null;
       }
     };
     return () => ws.close();
@@ -95,6 +115,8 @@ export function ChatWindow({ sessionId, onQueueChanged }: Props) {
       ? `${text}${text ? "\n\n" : ""}[첨부 파일: ${attachment.filename}]\n${attachment.text}`
       : text;
     wsRef.current.send(payload);
+    streamingIdRef.current = null;
+    setWaiting(true);
 
     setInput("");
     setAttachment(null);
@@ -112,9 +134,16 @@ export function ChatWindow({ sessionId, onQueueChanged }: Props) {
         )}
         {messages.map((m) => (
           <div key={m.id} className={`chat-bubble chat-bubble-${m.role}`}>
-            {m.text}
+            {m.role === "assistant" ? <Markdown text={m.text} /> : m.text}
           </div>
         ))}
+        {waiting && streamingIdRef.current === null && (
+          <div className="chat-bubble chat-bubble-assistant typing-indicator">
+            <span className="typing-dot" />
+            <span className="typing-dot" />
+            <span className="typing-dot" />
+          </div>
+        )}
         {pendingApprovalItemId && (
           <ApprovalPrompt
             itemId={pendingApprovalItemId}
@@ -128,7 +157,12 @@ export function ChatWindow({ sessionId, onQueueChanged }: Props) {
       </div>
       {(attachment || attaching || attachError) && (
         <div className="chat-attachment-row">
-          {attaching && <span className="muted small">파일 읽는 중...</span>}
+          {attaching && (
+            <span className="muted small attaching-indicator">
+              <span className="typing-dot" />
+              파일 읽는 중... (스캔된 PDF는 몇 초~십몇 초 더 걸릴 수 있어요)
+            </span>
+          )}
           {attachment && !attaching && (
             <span className="attachment-chip">
               📎 {attachment.filename}
@@ -148,11 +182,12 @@ export function ChatWindow({ sessionId, onQueueChanged }: Props) {
         <input
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && send()}
-          placeholder="메시지를 입력하세요 (이력서 파일도 첨부할 수 있어요)"
+          onKeyDown={(e) => e.key === "Enter" && !waiting && send()}
+          placeholder={waiting ? "응답을 기다리는 중..." : "메시지를 입력하세요 (이력서 파일도 첨부할 수 있어요)"}
+          disabled={waiting}
         />
-        <button onClick={send} disabled={!connected}>
-          보내기
+        <button onClick={send} disabled={!connected || waiting}>
+          {waiting ? "응답 중..." : "보내기"}
         </button>
       </div>
     </div>

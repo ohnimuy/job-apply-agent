@@ -102,7 +102,7 @@ export interface ProfileOut {
 }
 
 export type ChatEvent =
-  | { type: "text"; text: string }
+  | { type: "text_delta"; text: string }
   | { type: "tool_call"; name: string; input: Record<string, unknown> }
   | { type: "tool_result"; name: string; result: Record<string, unknown> }
   | { type: "done" };
@@ -120,6 +120,7 @@ export const api = {
   logout: () => request<{ ok: boolean }>("/auth/logout", { method: "POST" }),
 
   listQueue: (status?: string) => request<QueueItem[]>(`/queue${status ? `?status=${status}` : ""}`),
+  getQueueItem: (id: string) => request<QueueItem>(`/queue/${id}`),
   approveItem: (id: string) => request<QueueItem>(`/queue/${id}/approve`, { method: "POST" }),
   skipItem: (id: string) => request<QueueItem>(`/queue/${id}/skip`, { method: "POST" }),
 

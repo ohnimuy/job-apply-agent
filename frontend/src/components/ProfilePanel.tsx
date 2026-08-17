@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { api, type ProfileOut } from "../api/client";
+import { Markdown } from "./Markdown";
 
 export function ProfilePanel() {
   const [open, setOpen] = useState(false);
@@ -56,7 +57,9 @@ export function ProfilePanel() {
                     </ul>
                   </div>
                 )}
-                <pre className="profile-rendered-text">{profile.rendered_text}</pre>
+                <div className="profile-rendered-text">
+                  <Markdown text={profile.rendered_text} />
+                </div>
               </>
             )}
           </div>

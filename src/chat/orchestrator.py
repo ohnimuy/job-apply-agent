@@ -125,35 +125,42 @@ async def run_turn(
     """사용자 메시지 하나를 처리하고, WebSocket으로 보낼 이벤트를 순서대로 yield한다.
 
     이벤트 형태:
-      {"type": "text", "text": ...}
+      {"type": "text_delta", "text": ...}
       {"type": "tool_call", "name": ..., "input": ...}
       {"type": "tool_result", "name": ..., "result": ...}
       {"type": "done"}
-    """
+
+    client.messages.create()(비스트리밍) 대신 client.messages.stream()을 쓴다 -
+    비스트리밍은 모델이 응답 전체(설명 텍스트 + 툴 호출 JSON)를 다 만들 때까지
+    프론트엔드가 아무 신호도 못 받는다. 실사용 중 "첨부 후 반응이 없다",
+    "왜 이렇게 느린지 모르겠다"는 두 피드백 다 이 지점이 원인이었다 - 실제
+    총 소요시간은 크게 다르지 않아도, 첫 토큰이 오기까지의 체감 시간이
+    스트리밍에서 훨씬 짧다. text_stream은 text 타입 콘텐츠 블록의 델타만
+    주므로(tool_use 파라미터의 input_json_delta는 별도) 툴 호출 자체는
+    지금처럼 get_final_message()로 받은 완성된 메시지에서 그대로 처리한다."""
     chat_repo.append_message(conversation_id, "user", [{"type": "text", "text": user_text}])
 
     history = chat_repo.load_history(conversation_id)
     messages = [{"role": m["role"], "content": m["content"]} for m in history]
 
-    client = anthropic.AsyncAnthropic()
+    client = anthropic.AsyncAnthropic(timeout=60.0)
 
     while True:
         messages = _compact_messages(messages)
-        response = await client.messages.create(
+        async with client.messages.stream(
             model=MODEL,
             max_tokens=4096,
             system=SYSTEM_PROMPT,
             tools=chat_tools.TOOLS,
             messages=messages,
-        )
+        ) as stream:
+            async for text in stream.text_stream:
+                yield {"type": "text_delta", "text": text}
+            response = await stream.get_final_message()
 
         assistant_content = [block.model_dump() for block in response.content]
         chat_repo.append_message(conversation_id, "assistant", assistant_content)
         messages.append({"role": "assistant", "content": assistant_content})
-
-        for block in assistant_content:
-            if block["type"] == "text":
-                yield {"type": "text", "text": block["text"]}
 
         tool_use_blocks = [b for b in assistant_content if b["type"] == "tool_use"]
         if not tool_use_blocks:
