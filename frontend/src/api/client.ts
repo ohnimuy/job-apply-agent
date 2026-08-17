@@ -78,6 +78,7 @@ export interface CareerLedger {
     company: string;
     title: string;
     period: string;
+    is_current: boolean;
     achievements: string[];
     tech_stack: string[];
   }[];

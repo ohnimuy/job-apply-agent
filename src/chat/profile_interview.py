@@ -48,6 +48,10 @@ MERGE_SYSTEM_PROMPT = """\
    찾아 고치고, 새 항목이면 추가하세요.
 4. 전체 원장(모든 필드)을 항상 다시 제출하세요 - 일부만 보내면 나머지가
    사라진 것으로 간주됩니다.
+5. [새 정보]에 이직/퇴사/입사 소식이 있으면 work_experiences의 is_current를
+   갱신하세요 - 새 회사에 입사했다는 내용이면 그 항목을 is_current=true로
+   추가/수정하고, 기존에 is_current=true였던 다른 항목은 false로 바꾸세요
+   (한 번에 한 회사만 재직 중).
 """
 
 _PROGRESS: dict[str, dict] = {}  # conversation_id -> {"index": int, "answers": dict}

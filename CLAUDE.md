@@ -709,6 +709,26 @@ pypdf 결과가 비어있고 확장자가 `.pdf`일 때만 이 함수를 호출�
 `is_ledger_effectively_empty()`가 예전 ">200자" 가드를 대체합니다
 (렌더링이 결정론적이라 글자수 기준은 더 이상 의미가 없음).
 
+**`WorkExperience.is_current: bool`(2026-08-17 후반 추가)**: 연봉협상
+자료(`negotiation_writer.py`)나 이력서 초안이나 결국 "지금 다니는 회사가
+어딘지" 알아야 하는데, `period`가 자유 텍스트("2021.03 ~ 현재" 같은)라
+그걸 파싱해서 추론하는 건 깨지기 쉽다는 지적을 받고 명시적 필드로
+뺐습니다. Pydantic 기본값(`False`)이 있어서 `Profile.data`가 JSON
+컬럼이라 마이그레이션도 필요 없습니다 (기존 원장은 로드 시 전부
+`is_current=False`로 채워짐 - 실제로 아래에서 이 상태가 그대로
+`find_ledger_gaps()`의 새 gap으로 이어지는 것까지 확인함).
+`render_ledger_as_text()`가 해당 경력 옆에 "(현재 재직 중)"을 붙이고,
+`find_ledger_gaps()`는 `work_experiences`가 하나라도 있는데 그중
+`is_current=True`가 하나도 없으면 "현재 재직 중인 회사가 표시되어 있지
+않습니다" gap을 추가합니다 (경력이 아예 없는 경우의 기존 gap과는 배타적 -
+`elif`). `setup_profile.py`의 `BOOTSTRAP_SYSTEM_PROMPT`와
+`profile_interview.py`의 `MERGE_SYSTEM_PROMPT` 둘 다 "동시에 두 개 이상
+true로 두지 말 것", "이직/퇴사 언급 시 기존 항목은 false로, 새 항목은
+true로 갱신할 것"을 명시합니다. 실 API 호출로 검증함: 기존 원장에 일부러
+틀리게 `is_current=True`를 심어둔 회사가 있는 상태에서 "이직했어" freeform
+업데이트를 보내니, 새 회사가 `is_current=True`로, 예전 회사는 `False`로
+정확히 갱신되는 것까지 확인.
+
 ### `src/setup_profile.py`
 
 `QUESTIONS`(7개 섹션 인터뷰 질문)는 그대로, `BOOTSTRAP_SYSTEM_PROMPT`

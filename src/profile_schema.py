@@ -33,6 +33,7 @@ class WorkExperience(BaseModel):
     company: str
     title: str = ""
     period: str = ""  # 자유 텍스트: "2021.03 ~ 2023.05" / "2021.03 ~ 재직중"
+    is_current: bool = False  # 지금 재직 중인 회사인지 - period 자유 텍스트 파싱에 기대지 않기 위한 명시적 플래그
     achievements: list[str] = Field(default_factory=list)
     tech_stack: list[str] = Field(default_factory=list)
 
@@ -108,6 +109,11 @@ def find_ledger_gaps(ledger: CareerLedger) -> list[str]:
         gaps.append("한 줄 소개(엘리베이터 피치)가 없습니다.")
     if not ledger.work_experiences and not ledger.projects:
         gaps.append("경력이나 프로젝트 정보가 하나도 없습니다.")
+    elif ledger.work_experiences and not any(exp.is_current for exp in ledger.work_experiences):
+        gaps.append(
+            "현재 재직 중인 회사가 표시되어 있지 않습니다 - 지금 다니는 곳이 있다면 알려주세요 "
+            "(연봉협상 자료나 이력서를 정확히 만들려면 필요합니다)."
+        )
     for exp in ledger.work_experiences:
         if not exp.achievements:
             gaps.append(f"'{exp.company}' 경력에 주요 성과가 없습니다.")
@@ -143,7 +149,8 @@ def render_ledger_as_text(ledger: CareerLedger) -> str:
     if not ledger.work_experiences:
         lines.append("(미기재)")
     for exp in ledger.work_experiences:
-        lines.append(f"### {exp.company} ({exp.period or '기간 미기재'})")
+        current_tag = " (현재 재직 중)" if exp.is_current else ""
+        lines.append(f"### {exp.company} ({exp.period or '기간 미기재'}){current_tag}")
         lines.append(f"- 직무: {exp.title or '(미기재)'}")
         lines.append("- 주요 성과:" if exp.achievements else "- 주요 성과: (미기재)")
         lines += [f"  - {a}" for a in exp.achievements]
