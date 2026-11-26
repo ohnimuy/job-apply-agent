@@ -84,7 +84,8 @@ async def advance(user_id: str, conversation_id: str, answer: Optional[str]) -> 
         state["answers"][prev_key] = answer
 
     if state["index"] >= len(QUESTIONS):
-        ledger = await _organize(state["answers"])
+        existing = profile_repo.get_ledger(user_id)
+        ledger = await _organize(state["answers"], existing)
         profile_repo.save_ledger(user_id, ledger)
         _PROGRESS.pop(conversation_id, None)
         return {"done": True, "rendered_text": render_ledger_as_text(ledger)}
@@ -94,11 +95,26 @@ async def advance(user_id: str, conversation_id: str, answer: Optional[str]) -> 
     return {"done": False, "question": question}
 
 
-async def _organize(answers: dict) -> CareerLedger:
+async def _organize(answers: dict, existing: Optional[CareerLedger] = None) -> CareerLedger:
+    """인터뷰 답변을 구조화된 원장으로 만든다.
+
+    existing이 주어지고 비어있지 않으면(예: 회원가입 폼에서 이름을 먼저
+    받아 미리 채워둔 경우) 그 내용을 프롬프트에 같이 넣어서, 인터뷰
+    결과로 완전히 덮어써지지 않고 유지/병합되게 한다 - merge_freeform()과
+    같은 "기존 원장 + 새 정보" 패턴."""
     raw_answers_text = "\n\n".join(f"[{key}]\n{value}" for key, value in answers.items())
-    return await _call_ledger_tool(
-        BOOTSTRAP_SYSTEM_PROMPT, f"다음은 사용자 답변입니다:\n\n{raw_answers_text}"
-    )
+    # is_ledger_effectively_empty()는 "JD 매칭에 쓸 수 있는가"(pitch/경력/
+    # 프로젝트 유무) 기준이라 여기엔 안 맞는다 - 가입 시 이름만 미리 채워둔
+    # 원장은 그 기준으론 "비어있음"으로 잡히지만, 그래도 버리면 안 되는
+    # 값이다. 진짜 완전히 빈 기본값(CareerLedger())과만 비교한다.
+    if existing is not None and existing != CareerLedger():
+        content = (
+            f"[이미 알고 있는 정보 (JSON)]\n{existing.model_dump_json(indent=2)}\n\n"
+            f"다음은 사용자 인터뷰 답변입니다:\n\n{raw_answers_text}"
+        )
+    else:
+        content = f"다음은 사용자 답변입니다:\n\n{raw_answers_text}"
+    return await _call_ledger_tool(BOOTSTRAP_SYSTEM_PROMPT, content)
 
 
 async def merge_freeform(user_id: str, text: str) -> dict:

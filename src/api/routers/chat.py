@@ -104,6 +104,10 @@ async def chat_ws(websocket: WebSocket, session_id: str) -> None:
             user_id=user_id, conversation_id=session_id, graph=graph
         ):
             await websocket.send_json(event)
+        async for event in orchestrator.maybe_onboard(
+            user_id=user_id, conversation_id=session_id, graph=graph
+        ):
+            await websocket.send_json(event)
 
         while True:
             user_text = await websocket.receive_text()

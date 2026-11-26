@@ -118,6 +118,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ email, password }),
     }),
+  register: (email: string, password: string, name?: string) =>
+    request<{ id: string; email: string }>("/auth/register", {
+      method: "POST",
+      body: JSON.stringify({ email, password, name: name || undefined }),
+    }),
   logout: () => request<{ ok: boolean }>("/auth/logout", { method: "POST" }),
 
   listQueue: (status?: string) => request<QueueItem[]>(`/queue${status ? `?status=${status}` : ""}`),

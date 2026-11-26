@@ -17,6 +17,12 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class RegisterRequest(BaseModel):
+    email: str
+    password: str
+    name: Optional[str] = None
+
+
 class UserOut(BaseModel):
     id: str
     email: str

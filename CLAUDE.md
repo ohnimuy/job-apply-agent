@@ -448,6 +448,32 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   **연봉협상 자료 생성 안내 문단**: SYSTEM_PROMPT에 사용자가 "연봉협상
   자료 만들어줘" 같은 요청을 하면 `generate_negotiation_brief` 툴을
   호출하라는 안내가 있다 (`src/agents/negotiation_writer.py` 항목 참고).
+
+  **가입 직후 자동 온보딩 (`maybe_onboard()`, 2026-08-17 후반, 회원가입
+  기능과 함께 추가)**: `maybe_checkin()`과 정확히 같은 패턴 - WS 연결
+  직후 `routers/chat.py`가 `maybe_checkin` 다음에 이어서 호출한다. 게이트가
+  `maybe_checkin`과 상호 배타적이다: `maybe_checkin`의 1번 게이트가
+  "원장이 비어있지 않음"이라, 원장이 비어있으면 `maybe_checkin`은 이미
+  아무것도 안 하고 반환한다 - `maybe_onboard`는 정반대(원장이 비어있음) +
+  대화 이력이 비어있음, 이 두 조건만 본다. 통과하면
+  `"[시스템: 신규 가입 온보딩..."` 합성 트리거로 `run_turn()`을 그대로
+  호출한다 - **forced tool-use가 아니라 지시문 방식**을 의도적으로 골랐다
+  (SYSTEM_PROMPT에 "환영 인사 후 update_profile을 answer 없이 호출"로
+  안내). forced `tool_choice`를 썼다면 응답이 툴 호출 하나로만 나가서
+  "환영합니다!" 같은 인사 텍스트가 같은 턴에 못 나왔을 것 - `update_profile`
+  자체가 원래 "question이 오면 자연스럽게 물어보라"는 지시문 기반 계약이라
+  (`tools.py`의 `update_profile` 항목 참고), 체크인/`[첨부 파일: ...]`과
+  같은 대괄호 컨벤션을 그대로 따르는 게 자연스러웠다.
+
+  **부수 효과(의도된 것, 버그 아님)**: 신규 가입자뿐 아니라 `data/app.db`를
+  처음 만들 때 시딩되는 `SEED_USER_EMAIL` 유저도 원장이 비어있으면 로그인
+  즉시 온보딩이 자동 시작된다 - 게이트가 "원장이 비어있는가"만 보지
+  "신규 가입인가"를 안 보기 때문. 별도 코드 경로를 안 만든 데서 나오는
+  자연스러운 결과라 그대로 뒀다. 실 서버로 라이브 검증함: 새 이메일로
+  회원가입 → 폼이 사라지고 바로 채팅 화면 진입(별도 로그인 없음) → 사용자가
+  아무 말도 안 했는데 "안녕하세요! 함께 커리어를 관리해 나갈 수 있게 되어
+  기쁩니다 😊 먼저 기본 정보부터 여쭤볼게요..."로 자연스럽게 첫 부트스트랩
+  질문을 물어보는 것까지 확인.
 - `tools.py` — 툴 스키마(`writer.ANALYSIS_TOOL`과 같은 패턴) + `dispatch()`.
   `approve_batch`/`skip_items`는 항상 `status=="drafted"`로 먼저 필터링한
   뒤 `ingest_graph.resume_ingest()`를 거칩니다 (REST 레이어와 같은 안전장치).
@@ -488,6 +514,23 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   필요가 없고, 개인 원장 규모에서 토큰 비용 차이는 무의미하다는 판단).
   둘 다 `_call_ledger_tool()`(forced tool-use + `CareerLedger.model_validate()`)
   을 공유합니다.
+
+  **`advance()`의 마지막 저장 단계, `_organize()`가 기존 원장을 병합한다
+  (2026-08-17 후반, 회원가입 이름 미리 채우기 기능과 함께 추가/수정)**:
+  회원가입 시 `routers/auth.py`의 `register()`가 이름이 있으면
+  `contact.name`/`contact.email`만 채운 원장을 미리 저장해두는데,
+  `advance()`가 인터뷰 완료 시 `_organize(answers)`만 호출해 처음부터
+  새로 원장을 만들면 이 사전 정보가 통째로 사라진다. 그래서
+  `advance()`가 `profile_repo.get_ledger(user_id)`로 기존 원장을 가져와
+  `_organize(answers, existing)`에 같이 넘기고, `_organize()`는 `existing`
+  이 있으면 `[이미 알고 있는 정보 (JSON)]` 블록으로 프롬프트에 포함시킨다
+  (`merge_freeform()`과 같은 패턴). **주의**: 이 "비어있지 않음" 판정에
+  `is_ledger_effectively_empty()`를 쓰면 안 된다 - 그 함수는 "JD 매칭에
+  쓸 수 있는가"(pitch/경력/프로젝트 유무) 기준이라, 이름만 채워진 원장은
+  그 기준으로 "비어있음"으로 잡혀서 사전 정보가 조용히 버려진다(실제로
+  처음 구현했을 때 이 버그로 이름이 안 남는 걸 스크립트 검증 중
+  발견했다). 대신 `existing != CareerLedger()`(진짜 완전 기본값과의
+  비교)로 판정한다.
 - `login_sessions.py` — `executor.start_login()`이 띄운, 아직
   `confirm_login()`을 안 받은 헤드풀 브라우저 핸들을 담아두는 인메모리
   레지스트리. 역시 단일 프로세스 전제.
@@ -499,13 +542,30 @@ LangGraph `ingest_graph`가 쓰는 상태 스키마(`GraphState`, `JDInput`,
   함께 `app.state`에 보관 (요청마다 새로 안 만듦). `FRONTEND_ORIGIN`에 대해
   `allow_credentials=True`로 CORS 허용 (쿠키 인증이라 필요).
 - `security.py`/`deps.py` — `itsdangerous` 서명 쿠키 기반 최소 인증
-  (시딩 유저 1명, OAuth/CSRF 없음 - 로컬호스트 전용 단계 한정, 클라우드
-  노출 전 반드시 강화). `get_current_user_id()`가 사실상 모든 라우터의
-  인증 게이트입니다.
+  (OAuth/CSRF/이메일 인증/레이트리밋 없음 - 로컬호스트 전용 단계 한정,
+  클라우드 노출 전 반드시 강화). `get_current_user_id()`가 사실상 모든
+  라우터의 인증 게이트입니다. 둘 다 `user_id` 문자열만 다루는 범용
+  코드라 `bootstrap.seed_user()`가 만든 유저든 `POST /auth/register`로
+  새로 가입한 유저든 구분 없이 그대로 동작합니다 - 회원가입 추가 시
+  이 두 파일은 손 안 댔습니다.
 - `schemas.py` — Pydantic 요청/응답 모델 (`requirements.txt`에는 있었지만
   실제로는 안 쓰이던 pydantic이 여기서 처음 실사용됨).
-- `routers/` — `auth`, `chat`(세션 관리 + WebSocket + `POST /chat/attachments`
-  - 아래 참고), `queue`(대기열 CRUD/JD 인입/승인/스킵, 전부 그래프 경유 -
+- `routers/` — `auth`(로그인/로그아웃/`GET /me` + `POST /register` -
+  2026-08-17 후반 추가. `login()`과 거의 같은 모양: `AsyncSessionLocal`+
+  `select`로 이메일 중복 확인 → 400(빈 값/8자 미만 비밀번호) 또는
+  409(중복) → `bcrypt.hashpw(...)`로 해시(`bootstrap.seed_user()`와 정확히
+  같은 방식, passlib 아님) → `User` 행 생성(`IntegrityError`로 중복확인-
+  insert 사이 레이스 가드) → 가입과 동시에 `create_session_token()`+
+  `set_cookie()`로 바로 로그인 처리(별도 로그인 단계 없음). 비밀번호
+  검증을 Pydantic `Field(min_length=...)`가 아니라 핸들러 안에서 수동
+  `HTTPException(400, detail="문자열")`로 하는 이유: Pydantic 검증 실패는
+  `detail`이 문자열이 아니라 에러 객체 리스트라서, `client.ts`의
+  `request()`가 그대로 `Error(detail.detail)`로 던지면 프론트에
+  `[object Object]`가 뜬다 - 이 프로젝트의 다른 모든 `HTTPException`과
+  같은 패턴(문자열 detail)을 맞춘 것. `TestClient`로 가입 성공/자동로그인/
+  중복 409/짧은 비밀번호 400/bcrypt 해시 검증까지 실측함), `chat`(세션
+  관리 + WebSocket + `POST /chat/attachments` - 아래 참고),
+  `queue`(대기열 CRUD/JD 인입/승인/스킵, 전부 그래프 경유 -
   `/queue/jd/image`가 파일 업로드 엔드포인트의 원조 템플릿:
   `UploadFile` → `tempfile.NamedTemporaryFile` → 처리 → `finally`에서
   `os.unlink()`), `executor`(dry_run 기본 True), `platforms`(로그인
@@ -731,12 +791,22 @@ true로 갱신할 것"을 명시합니다. 실 API 호출로 검증함: 기존 �
 
 ### `src/setup_profile.py`
 
-`QUESTIONS`(7개 섹션 인터뷰 질문)는 그대로, `BOOTSTRAP_SYSTEM_PROMPT`
-(예전 `ORGANIZE_SYSTEM_PROMPT`에서 이름 변경)는 이제 자유 텍스트 마크다운이
-아니라 `LEDGER_TOOL`을 강제 호출해 `CareerLedger`로 구조화합니다. 둘 다
+`QUESTIONS`(7개 섹션 인터뷰 질문), `BOOTSTRAP_SYSTEM_PROMPT`(예전
+`ORGANIZE_SYSTEM_PROMPT`에서 이름 변경)는 자유 텍스트 마크다운이 아니라
+`LEDGER_TOOL`을 강제 호출해 `CareerLedger`로 구조화합니다. 둘 다
 `src/chat/profile_interview.py`가 재사용합니다. `run_interview(user_id)`가
 `profile_repo.save_ledger()`로 DB에 저장합니다. 블로킹 `input()` 루프는
 `cli.py setup-profile` 전용으로 남아있습니다.
+
+**2026-08-17 후반 두 가지 추가**: (1) `QUESTIONS`의 "career" 질문에
+"지금 재직 중인 곳이 있다면 어느 회사인지도 알려주세요"를 명시적으로
+추가했습니다 - `WorkExperience.is_current`를 모델이 기간 텍스트("~현재"
+등)에서 알아서 추론하게만 두면 사용자가 안 말해줄 수도 있어서, `is_current`
+필드를 명시 필드로 뺐던 것과 같은 이유로 질문 자체에도 명시적으로
+물어보게 했습니다. (2) `BOOTSTRAP_SYSTEM_PROMPT`에 원칙 6 추가 - 입력에
+"[이미 알고 있는 정보]"가 있으면(회원가입 폼에서 미리 받은 이름 등)
+버리지 말고 최종 원장에 포함시키라는 지시. `src/chat/profile_interview.py`
+의 `_organize()` 항목 참고.
 
 ### `profile/master_profile.md`
 
@@ -748,8 +818,19 @@ true로 갱신할 것"을 명시합니다. 실 API 호출로 검증함: 기존 �
 
 - `src/api/client.ts` — 쿠키 인증 fetch 래퍼 (`credentials: "include"`
   필수) + WebSocket 베이스 URL.
-- `src/App.tsx` — 로그인 화면 → 채팅 세션 생성 → `채팅 컬럼 + 사이드 패널`
-  레이아웃.
+- `src/App.tsx` — 인증 화면(`AuthScreen`) → 채팅 세션 생성 → `채팅 컬럼 +
+  사이드 패널` 레이아웃. `AuthScreen`(2026-08-17 후반, 예전
+  `LoginScreen`을 대체)은 로그인/가입 폼을 하나로 합치고
+  `mode: "login" | "signup"` state로 토글한다 - 두 폼이 레이아웃/에러/busy
+  상태를 100% 공유하고 차이는 제목/버튼 라벨/비밀번호 확인 필드/호출하는
+  API(`api.login` vs `api.register`)뿐이라 별도 컴포넌트 파일로 안
+  쪼갰다(로그인 화면은 원래도 `ApprovalPrompt.tsx`/`QueuePanel.tsx` 같은
+  사이드바 패널과 달리 `App.tsx`에 인라인으로 있었음). 가입 후 프로필
+  정보 수집은 별도 폼을 안 만들고 `orchestrator.maybe_onboard()`(서버
+  쪽, 위 `orchestrator.py` 항목 참고)가 가입 직후 자동으로 시작하는 채팅
+  인터뷰로 처리한다 - 프론트는 이 온보딩 시작에 대해 아무것도 몰라도
+  된다(서버가 먼저 말 거는 턴도 기존 `text_delta` 등 이벤트로 그대로
+  렌더링됨).
 - `src/components/ChatWindow.tsx` — WebSocket 메시지 스트림. `tool_result`
   이벤트에서 `add_jd`가 `status: "drafted"` 항목을 반환하면 그 자리에서
   `ApprovalPrompt`를 띄웁니다 (별도의 서버 푸시 `approval_prompt` 이벤트
@@ -912,9 +993,12 @@ JD를 하나 넣어서 승인 직전까지 끝까지 사용해보고 나온 피�
   UNMATCHED로 사람에게 넘어갑니다 (의도된 제약 - 잘못 추측하면 되돌리기
   번거로운 상태를 만들 수 있어서). `jobkorea.py`/`saramin.py`/`linkedin.py`
   는 아직 스텁이라 이 개선이 적용된 건 `wanted.py`뿐입니다.
-- 인증이 최소 구성입니다 (시딩 유저 1명 + 서명 쿠키, OAuth/CSRF/레이트리밋
-  없음) - 로컬호스트 전용 단계이므로 지금은 괜찮지만 클라우드에 노출하기
-  전에 반드시 강화해야 합니다.
+- 인증이 최소 구성입니다 (시딩 유저 + `POST /auth/register` 자체 가입,
+  서명 쿠키, OAuth/CSRF/이메일 인증/레이트리밋 없음) - 로컬호스트 전용
+  단계이므로 지금은 괜찮지만 클라우드에 노출하기 전에 반드시 강화해야
+  합니다. `bootstrap.seed_user()`는 그대로 남아있고(로컬 관리자 계정),
+  자체 가입은 그 위에 추가된 것이라 둘이 공존합니다 - 둘 다 그냥 `User`
+  행이라 구분 없이 동일하게 취급됩니다.
 - 헤드풀 브라우저 로그인(`start_login`/`login`)은 FastAPI 서버(또는 CLI)와
   사용자가 같은 머신에 있을 때만 동작합니다 - 원격 배포 시 다른 방식(원격
   브라우저 스트리밍 또는 수동 쿠키 export)이 필요합니다. 아직 풀지 않은

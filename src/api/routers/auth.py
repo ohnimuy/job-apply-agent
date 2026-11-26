@@ -6,14 +6,68 @@ from __future__ import annotations
 import bcrypt
 from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
+from ...db import profile_repo
 from ...db.engine import AsyncSessionLocal
 from ...db.models import User
+from ...profile_schema import CareerLedger
 from ..deps import get_current_user_id
-from ..schemas import LoginRequest, UserOut
+from ..schemas import LoginRequest, RegisterRequest, UserOut
 from ..security import SESSION_COOKIE_NAME, SESSION_MAX_AGE, create_session_token
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+@router.post("/register", response_model=UserOut)
+async def register(payload: RegisterRequest, response: Response) -> UserOut:
+    """자체 회원가입. 시딩 유저(bootstrap.seed_user())와 별개로 누구나 새
+    계정을 만들 수 있게 한다 - 로컬호스트 전용 단계라 이메일 인증/레이트리밋은
+    없다 (CLAUDE.md "알려진 한계" 참고).
+
+    비밀번호 검증은 Pydantic Field 제약이 아니라 여기서 직접 한다 - Field
+    제약 위반 시 FastAPI가 detail을 리스트로 반환하는데, client.ts의
+    request()는 detail이 문자열이라고 가정하고 그대로 Error 메시지로 쓴다.
+    기존 401/404들과 같은 HTTPException(status, detail=문자열) 패턴을
+    맞춘다."""
+    email = payload.email.strip()
+    if not email or not payload.password:
+        raise HTTPException(status_code=400, detail="이메일과 비밀번호를 입력해주세요.")
+    if len(payload.password) < 8:
+        raise HTTPException(status_code=400, detail="비밀번호는 8자 이상이어야 합니다.")
+
+    async with AsyncSessionLocal() as session:
+        result = await session.execute(select(User).where(User.email == email))
+        if result.scalar_one_or_none() is not None:
+            raise HTTPException(status_code=409, detail="이미 가입된 이메일입니다.")
+
+        password_hash = bcrypt.hashpw(payload.password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+        user = User(email=email, password_hash=password_hash)
+        session.add(user)
+        try:
+            await session.commit()
+        except IntegrityError:
+            # 중복 확인과 insert 사이의 레이스 - 동시에 같은 이메일로 가입 시도한 경우
+            raise HTTPException(status_code=409, detail="이미 가입된 이메일입니다.")
+
+    name = (payload.name or "").strip()
+    if name:
+        # 가입 폼에서 미리 받은 이름을 원장에 바로 채워둔다 - 나머지(경력 등)는
+        # maybe_onboard()가 자동으로 시작하는 채팅 인터뷰가 채운다. 인터뷰
+        # 마지막 단계(profile_interview._organize())가 기존 원장을 덮어쓰지
+        # 않고 병합하도록 되어 있어서 이 값이 그대로 유지된다.
+        ledger = CareerLedger.model_validate({"contact": {"name": name, "email": email}})
+        profile_repo.save_ledger(user.id, ledger)
+
+    token = create_session_token(user.id)
+    response.set_cookie(
+        SESSION_COOKIE_NAME,
+        token,
+        httponly=True,
+        samesite="lax",
+        max_age=SESSION_MAX_AGE,
+    )
+    return UserOut(id=user.id, email=user.email)
 
 
 @router.post("/login", response_model=UserOut)

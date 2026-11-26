@@ -44,6 +44,15 @@
   font-size: 13px;
 }
 
+.login-screen .mode-toggle {
+  margin-top: 4px;
+  background: none;
+  border: none;
+  color: var(--accent);
+  font-size: 13px;
+  padding: 4px 0;
+}
+
 /* --- 전체 레이아웃: 채팅 + 사이드 패널 --- */
 
 /* 앱 셸을 뷰포트 높이에 고정하고(overflow: hidden), 채팅/사이드바 두 칼럼이

@@ -73,6 +73,11 @@ update_profile_freeform 툴로 그 내용을 프로필에 반영하세요. 단, 
 사용자에게 그 사실을 자연스럽게 설명하고 텍스트를 선택/복사할 수 있는
 형식으로 다시 시도해달라고 안내하세요.
 
+사용자 메시지가 "[시스템: 신규 가입 온보딩"으로 시작하면, 사용자가 방금
+회원가입을 마쳤고 프로필이 아직 없는 상황입니다. 이 사실을 그대로
+노출하지 말고, 짧게 환영 인사를 건넨 뒤 곧바로 update_profile을 answer
+없이 호출해서 첫 질문을 받고, 그 질문을 자연스럽게 이어서 물어보세요.
+
 사용자 메시지가 "[시스템: 능동적 체크인"으로 시작하면, 이번 턴은 사용자가
 먼저 말을 건 게 아니라 원장이 오래 갱신되지 않아 에이전트가 먼저 말을 거는
 상황입니다. 이 사실을 사용자에게 그대로 노출하지 말고, 자연스럽게 인사하며
@@ -264,6 +269,40 @@ async def maybe_checkin(*, user_id: str, conversation_id: str, graph: Any) -> As
 
     profile_repo.mark_checkin_sent(user_id)
     trigger_text = _build_checkin_trigger_text(find_ledger_gaps(ledger))
+    async for event in run_turn(
+        user_id=user_id, conversation_id=conversation_id, user_text=trigger_text, graph=graph
+    ):
+        yield event
+
+
+def _build_onboarding_trigger_text() -> str:
+    return (
+        "[시스템: 신규 가입 온보딩 - 사용자가 방금 회원가입을 마쳤고, "
+        "아직 프로필(career ledger)이 비어 있습니다. 사용자가 먼저 말을 건 게 "
+        "아니라 에이전트가 먼저 온보딩을 시작하는 상황입니다.]"
+    )
+
+
+async def maybe_onboard(*, user_id: str, conversation_id: str, graph: Any) -> AsyncIterator[dict]:
+    """WebSocket 연결 직후, 원장이 완전히 비어있고 이 대화에 메시지가 없으면
+    부트스트랩 인터뷰(update_profile)를 자동으로 시작한다.
+
+    maybe_checkin()과 게이트 조건이 상호 배타적이다 - maybe_checkin()의 1번
+    게이트가 "원장이 비어있지 않음"이므로, 원장이 비어있으면 maybe_checkin()
+    은 이미 아무것도 안 하고 반환한다. 여기서는 그 반대(비어있음)를 게이트로
+    쓴다 - routers/chat.py의 chat_ws()가 둘 다 순서대로 호출해도 최대 하나만
+    실제로 이벤트를 낸다.
+
+    부수 효과(의도된 것): 신규 가입자뿐 아니라 data/app.db를 처음 만들 때
+    시딩되는 SEED_USER_EMAIL 유저도 원장이 비어있으면 똑같이 온보딩이 자동
+    시작된다 - 별도 코드 경로를 안 만든 데서 나오는 자연스러운 결과."""
+    ledger = profile_repo.get_ledger(user_id)
+    if not is_ledger_effectively_empty(ledger):
+        return
+    if chat_repo.load_history(conversation_id):
+        return
+
+    trigger_text = _build_onboarding_trigger_text()
     async for event in run_turn(
         user_id=user_id, conversation_id=conversation_id, user_text=trigger_text, graph=graph
     ):

@@ -6,21 +6,39 @@ import { LoginPanel } from "./components/LoginPanel";
 import { ProfilePanel } from "./components/ProfilePanel";
 import "./App.css";
 
-function LoginScreen({ onLoggedIn }: { onLoggedIn: () => void }) {
+function AuthScreen({ onLoggedIn }: { onLoggedIn: () => void }) {
+  const [mode, setMode] = useState<"login" | "signup">("login");
+  const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  function toggleMode() {
+    setMode((m) => (m === "login" ? "signup" : "login"));
+    setError(null);
+    setPassword("");
+    setConfirmPassword("");
+  }
+
   async function submit(e: FormEvent) {
     e.preventDefault();
-    setBusy(true);
     setError(null);
+    if (mode === "signup" && password !== confirmPassword) {
+      setError("비밀번호가 일치하지 않습니다.");
+      return;
+    }
+    setBusy(true);
     try {
-      await api.login(email, password);
+      if (mode === "signup") {
+        await api.register(email, password, name);
+      } else {
+        await api.login(email, password);
+      }
       onLoggedIn();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "로그인에 실패했습니다.");
+      setError(err instanceof Error ? err.message : "요청에 실패했습니다.");
     } finally {
       setBusy(false);
     }
@@ -30,6 +48,15 @@ function LoginScreen({ onLoggedIn }: { onLoggedIn: () => void }) {
     <div className="login-screen">
       <form onSubmit={submit}>
         <h1>job-apply-agent</h1>
+        {mode === "signup" && (
+          <input
+            type="text"
+            placeholder="이름"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            autoFocus
+          />
+        )}
         <input
           type="email"
           placeholder="이메일"
@@ -43,10 +70,21 @@ function LoginScreen({ onLoggedIn }: { onLoggedIn: () => void }) {
           value={password}
           onChange={(e) => setPassword(e.target.value)}
         />
+        {mode === "signup" && (
+          <input
+            type="password"
+            placeholder="비밀번호 확인"
+            value={confirmPassword}
+            onChange={(e) => setConfirmPassword(e.target.value)}
+          />
+        )}
         <button type="submit" disabled={busy}>
-          로그인
+          {mode === "signup" ? "회원가입" : "로그인"}
         </button>
         {error && <div className="error">{error}</div>}
+        <button type="button" className="secondary mode-toggle" onClick={toggleMode}>
+          {mode === "signup" ? "이미 계정이 있으신가요? 로그인" : "계정이 없으신가요? 회원가입"}
+        </button>
       </form>
     </div>
   );
@@ -85,7 +123,7 @@ export default function App() {
   }
 
   if (!loggedIn) {
-    return <LoginScreen onLoggedIn={() => setLoggedIn(true)} />;
+    return <AuthScreen onLoggedIn={() => setLoggedIn(true)} />;
   }
 
   if (!sessionId) {
