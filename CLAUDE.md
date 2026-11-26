@@ -17,7 +17,7 @@ JD 분석/작성 에이전트 양쪽에 씁니다.
 기존 CLI(`cli.py`)는 DB/그래프 레이어를 직접 찌르는 얇은 로컬 dev/admin
 도구로 남아있습니다 - 주 인터페이스는 웹 채팅 UI입니다. 재설계 배경과
 Stage별 설계 결정, 그리고 가장 최근 계획은
-`C:\Users\aeb\.claude\plans\imperative-toasting-hellman.md`에 있습니다 (이
+`%USERPROFILE%\.claude\plans\imperative-toasting-hellman.md`에 있습니다 (이
 계획 파일은 세션마다 그때그때의 최신 계획으로 덮어써집니다 - 2026-08-16
 CLI→서비스 재설계, 2026-08-17 이력 원장 재설계, 2026-08-17 후반 커리어
 관리 에이전트 계획 순으로 이미 여러 번 교체됐습니다. 지금 파일 내용은 가장
